@@ -1,201 +1,269 @@
-# AMDZenPM
+# AMDZen
 
-AMDZenPM is a macOS kernel extension (x86_64, macOS 11 to 26) for AMD Zen CPUs: families 17h, 18h (Hygon), 19h and 1Ah. It manages CPU power and frequency from inside the kernel, starting at boot. It also reports temperature, energy/power, voltage and per-core frequency.
+[Tiếng Việt](README.vi.md) · [Releases](https://github.com/Dino-VN/AMDZen/releases)
 
-Each function is modelled on a Linux driver:
+[![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20the%20project-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/dinovn)
 
-| Function | Linux reference | Registers |
+**Quick links:** [Requirements](#requirements) · [What works](#what-works) · [Install](#install) · [Verify](#check-that-it-loaded) · [Configuration](#configuration) · [Monitoring](#monitoring-and-runtime-control) · [SMC keys](#smc-keys-amdzensmckext) · [CC6 idle](#cc6-idle-hook) · [Hypervisor](#amd-v-svm-hypervisor-amdzenhvkext) · [Build](#build-from-source) · [Support](#support)
+
+Native macOS kernel extensions (x86_64, macOS 11 to 26) for AMD Zen CPUs
+(families 17h, 18h Hygon, 19h and 1Ah) on OpenCore: in-kernel power and
+frequency management, hardware sensors, VirtualSMC telemetry, and native
+AMD-V (SVM) `Hypervisor.framework` virtualization.
+
+The project ships three kexts:
+
+| Kext | What it does | Depends on |
 |---|---|---|
-| Tctl / Tdie / per-CCD temperature | `k10temp` | SMN 0x59800, CCD at +0x154 / 0x300 / 0x308 / 0x1F0 |
-| Package and per-core energy and power | `rapl`, `amd_energy` | MSR C001_0299/029A/029B, 32-bit counters with wrap handling |
-| Vcore / Vsoc / current (SVI2) | `zenpower` | SMN 0x5A00C / 0x5A010 / 0x5A014 / 0x6F038 |
-| Effective frequency, load, IPC | `aperfmperf`, turbostat | APERF/MPERF/TSC/IRPERF |
-| P-state control | `acpi-cpufreq` | C001_0061..006B, written per thread |
-| CPPC + EPP | `amd-pstate` (MSR path) | C001_02B0..02B4 |
-| Autonomous CPPC + native macOS signals | `amd-pstate` (ACPI PCC path) | `_CPC` / PCCT shared memory; scheduler urgency and native power/thermal hints |
-| Boost (CPB) | `acpi-cpufreq` boost | HWCR[25] |
-| Governors | schedutil / ondemand / conservative | `ZenModel.cpp`, integer math only |
+| `AMDZenPM.kext` | In-kernel CPU power/frequency management (ACPI PCC CPPC, MSR CPPC, legacy P-states, CC6 idle hook) and Tctl/Tdie/RAPL/SVI2 sensors | nothing |
+| `AMDZenSMC.kext` | VirtualSMC plugin publishing AMDZenPM temperature, power, voltage, and current readings as standard SMC keys | Lilu, VirtualSMC, AMDZenPM |
+| `AMDZenHV.kext` | Native AMD-V (SVM) + 4-level NPT backend for macOS `Hypervisor.framework` (`kern.hv_support=1`) | nothing |
 
-Register details and Linux sources are in `docs/research/`.
+## Requirements
 
-## Quick Install / Update (Interactive CLI)
+- **macOS 11 Big Sur to macOS 26 Tahoe** (Darwin 20–25, x86_64).
+- **OpenCore** on an AMD Zen CPU (families `17h`, `18h`, `19h`, `1Ah`).
+- For `AMDZenHV.kext`: **SVM Mode** enabled in BIOS. No boot-args required.
+- For `AMDZenSMC.kext`: [Lilu](https://github.com/acidanthera/Lilu/releases) and
+  [VirtualSMC](https://github.com/acidanthera/VirtualSMC/releases).
+- **No conflicting AMD power/sensor kexts:** remove or disable
+  `AMDRyzenCPUPowerManagement.kext` and `SMCAMDProcessor.kext` (and never inject
+  Intel's `SMCProcessor.kext`).
 
-Install, update, or uninstall prebuilt `AMDZenPM.kext`, `AMDZenSMC.kext`, and `AMDZenHV.kext` directly from GitHub Releases into your OpenCore EFI (with automatic `config.plist` backup and update):
+## What works
+
+Hardware-verified on a **Ryzen 7 5700X** (Zen 3, Vermeer) running **macOS 26.7.3 (25G342)** on OpenCore.
+
+### Power management & sensors (`AMDZenPM` / `AMDZenSMC`)
+
+| Function | Linux reference | Registers | Status |
+|---|---|---|---|
+| Tctl / Tdie / per-CCD temperature | `k10temp` | SMN `0x59800`, CCD `+0x154 / 0x300 / 0x308 / 0x1F0` | Works |
+| Package & per-core energy / power | `rapl`, `amd_energy` | MSR `C001_0299 / 029A / 029B` | Works |
+| Vcore / VSoC / current (SVI2) | `zenpower` | SMN `0x5A00C / 0x5A010 / 0x5A014 / 0x6F038` | Works |
+| Effective frequency, load, IPC | `aperfmperf`, turbostat | `APERF / MPERF / TSC / IRPERF` | Works |
+| Autonomous CPPC + EPP (ACPI PCC) | `amd-pstate` (PCC) | `_CPC` / PCCT shared memory, native macOS signals | Works |
+| CPPC + EPP (MSR) | `amd-pstate` (MSR) | MSR `C001_02B0..02B4` | Works |
+| Legacy P-state governors | `acpi-cpufreq` | MSR `C001_0061..006B` (`schedutil` / `ondemand` / `conservative`) | Works |
+| CC6 deep idle hook | `acpi_idle` | `CStateAddr + k`, MWAIT C1 / CC6 (87.5% idle residency on 5700X) | Works (sleep/wake untested) |
+| VirtualSMC keys (`AMDZenSMC`) | — | `TC0D`, `TC0P`, `TCXc`, `TC0c..TC7c`, `PCPT`, `PCPC`, `VC0C`, `VCSC`, `IC0C` | Works |
+| SVI3 telemetry (Zen 4 / Zen 5) | — | No public documentation | Not implemented |
+
+### Native Hypervisor (`AMDZenHV`)
+
+| Feature | Status | Notes |
+|---|---|---|
+| `kern.hv_support=1` (`Hypervisor.framework`) | Works | System-wide native AMD-V (SVM) + 4-level NPT + VMX/VMCS ↔ SVM/VMCB translation |
+| Android Studio AVD / QEMU HVF | Works | Verified booting Android 17 QPR2 (`Pixel 10 Pro`, 16KB pages, Play Store) at near-native CPU speed |
+| Multi-vCPU SMP, targeted IPIs (`_cpu_interrupt`), VMCB clean bits | Works | Zero `VMEXIT_INVALID`, clean VM start/stop lifecycle |
+| Public Apple KPIs only | Works | Zero dependency on `com.apple.kpi.private` or Lilu |
+
+Register details and architecture notes are in [`docs/research/`](docs/research/).
+
+## Install
+
+Keep a bootable copy of your current EFI on a USB stick before making changes.
+
+### Installer script (recommended)
+
+Run this single command in Terminal — it fetches the interactive CLI from GitHub,
+downloads the prebuilt `.zip` from [Releases](https://github.com/Dino-VN/AMDZen/releases/latest),
+shows a full install plan before touching anything, and installs/updates your
+OpenCore EFI automatically (no Xcode or Python required):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dino-VN/AMDZen/main/install.sh | bash
 ```
 
-Optional flags:
-- `--version v0.0.3` — fetch a specific GitHub Release tag
-- `--oc-dir /Volumes/EFI/EFI/OC` — target a specific OpenCore directory
-- `--status` — print live loaded kexts and `kern.hv_support` / `kern.amdzenhv` status
+What the installer does for you:
 
-## Build
+1. detects the EFI partition OpenCore booted from (with interactive selection or custom path);
+2. lets you pick which kexts to install or update (`AMDZenPM.kext`, `AMDZenSMC.kext`, `AMDZenHV.kext`);
+3. checks OpenCore `Misc → Security → Vault` before editing;
+4. previews the exact **Install Plan** and asks for confirmation before making any change;
+5. backs up `config.plist` and every replaced/removed kext to `~/Desktop/AMDZen-backup-<date>/`;
+6. copies the selected kexts into `EFI/OC/Kexts`, updates `Kernel → Add` in the proper load order, detects conflicting `AMDRyzenCPUPowerManagement.kext` / `SMCAMDProcessor.kext`, and validates `config.plist` with `plutil -lint`.
+
+Useful flags (when running `./install.sh` or `curl ... | bash -s -- <flags>`):
+`--dry-run` previews changes without writing, `--force` reinstalls the same version,
+`--version v0.0.3` fetches a specific release, `--efi /Volumes/EFI` skips EFI selection,
+`--status` prints live kext and hypervisor status.
+
+### Manual install
+
+Download `AMDZen-<version>.zip` from [Releases](https://github.com/Dino-VN/AMDZen/releases).
+
+1. Mount your OpenCore EFI partition:
+
+   ```sh
+   diskutil list
+   sudo diskutil mount disk0s1
+   ```
+
+2. Disable or remove conflicting kexts (`AMDRyzenCPUPowerManagement.kext`,
+   `SMCAMDProcessor.kext`, `SMCProcessor.kext`) from `EFI/OC/Kexts` and
+   `config.plist → Kernel → Add`.
+
+3. Copy the kexts you want (`AMDZenPM.kext`, `AMDZenSMC.kext`, `AMDZenHV.kext`)
+   into `EFI/OC/Kexts`.
+
+4. Add them to `Kernel → Add` in this order:
+
+   | # | BundlePath | ExecutablePath | MinKernel | Notes |
+   |---|---|---|---|---|
+   | 1 | `Lilu.kext` | `Contents/MacOS/Lilu` | | Only required if using `AMDZenSMC.kext` |
+   | 2 | `VirtualSMC.kext` | `Contents/MacOS/VirtualSMC` | | Only required if using `AMDZenSMC.kext` |
+   | 3 | `AMDZenPM.kext` | `Contents/MacOS/AMDZenPM` | `20.0.0` | Does not require Lilu |
+   | 4 | `AMDZenSMC.kext` | `Contents/MacOS/AMDZenSMC` | `20.0.0` | Must load after `VirtualSMC` and `AMDZenPM` |
+   | 5 | `AMDZenHV.kext` | `Contents/MacOS/AMDZenHV` | `20.0.0` | Standalone; no Lilu and no boot-args required |
+
+   For every entry: `PlistPath` = `Contents/Info.plist`, `Arch` = `x86_64`, `Enabled` = `true`.
+
+5. Save, unmount EFI, and reboot.
+
+### Check that it loaded
 
 ```sh
-make          # build/AMDZenPM.kext (ad-hoc signed)
-make check    # offline link check against the installed kernel (does not load the kext)
-make test     # unit tests for decode and governor logic (runs on the host)
+kmutil showloaded --list-only | grep AMDZen
+sysctl kern.hv_support kern.amdzenhv
+sysctl kern.amdzen.governor kern.amdzen.profile kern.amdzen.idle_mode
+ioreg -l -w0 -c AMDZenPM | grep -A30 '"Sensors"'
 ```
 
-Requirements: Xcode 26 with the MacOSX SDK. The build uses clang directly; there is no Xcode project.
+Expected:
+- `AMDZenPM`: `kern.amdzen.governor` reports `active` (CPPC) or `schedutil` (legacy), and `Sensors` shows live temperatures/power.
+- `AMDZenSMC`: `ioreg -l -w0 -c AMDZenSMC` shows `Status = "active"` and published `SMCKeys`.
+- `AMDZenHV`: `kern.hv_support: 1` and `kern.amdzenhv.status: active` (`vmexits_invalid: 0`).
 
-## Installing (OpenCore)
-
-1. **Disable the other AMD power-management kexts:** `AMDRyzenCPUPowerManagement.kext` and `SMCAMDProcessor.kext`.
-   - Both drivers write the same MSRs and use the same SMN register pair.
-   - If AMDZenPM detects one of them, it switches to monitor-only mode and stops reading SMN. Its `block_reason` then reads `conflict`.
-2. Copy `build/AMDZenPM.kext` to `EFI/OC/Kexts`. Add an entry to `Kernel → Add` with `MinKernel` 20.0.0. It does not need Lilu.
-3. **First boot:** add the boot-arg `-amdzenro` (read-only). Check that the sensor readings are correct, then remove it.
+| Symptom | What to do |
+|---|---|
+| `AMDZenPM` reports `block_reason = conflict` | Disable `AMDRyzenCPUPowerManagement.kext` and `SMCAMDProcessor.kext` in `config.plist` |
+| `AMDZenHV` reports `svm-disabled-in-bios` | Enable **SVM Mode** (AMD-V) in motherboard BIOS |
+| Need to bypass a kext at boot | Add `-amdzenoff` (PM), `-amdzensmcoff` (SMC), `-amdzenhvoff` (HV), or `amdzen.idle=0` (CC6 hook) in OpenCore boot-args |
 
 ## Configuration
 
-Settings are applied in this order of priority: boot-arg, then the keys in `Info.plist → IOKitPersonalities`, then the built-in defaults.
+Settings for `AMDZenPM` are applied in order of priority: boot-arg, then keys in
+`Info.plist → IOKitPersonalities`, then built-in defaults.
 
 | Boot-arg | Meaning |
 |---|---|
-| `-amdzenoff` | Do not load |
-| `-amdzenro` | Monitor only; block all control writes, including PCC |
-| `-amdzennocppc` | Disable CPPC selection; retain the legacy P-state backend |
+| `-amdzenoff` | Do not load `AMDZenPM` |
+| `-amdzensmcoff` | Do not start `AMDZenSMC` |
+| `-amdzenhvoff` | Emergency kill-switch: do not load `AMDZenHV` |
+| `-amdzenro` | `AMDZenPM` monitor-only mode; block all control writes, including PCC |
+| `-amdzennocppc` | Disable CPPC selection; retain legacy P-state backend |
 | `amdzen.gov=<name>` | `performance`, `powersave`, `schedutil`, `ondemand`, `conservative`, `userspace`, `active` (CPPC only), `none` or `auto` |
-| `amdzen.boost=0\|1` | Force boost off or on (default: leave as the BIOS set it) |
+| `amdzen.boost=0\|1` | Force boost off or on (default: preserve BIOS boot setting) |
 | `amdzen.epp=0..255` | EPP for `active` mode (default follows detected CPU profile) |
 | `amdzen.profile=<name>` | CPU power profile: `auto` (default), `desktop`, `mobile-perf`, `mobile-eco`, `workstation` |
 | `amdzen.ac=-1\|0\|1` | AC power override (`-1` auto from macOS, `0` battery, `1` AC) |
-| `amdzen.lpm=-1\|0\|1` | Low Power Mode override (`-1` auto from macOS, `0` off, `1` on) |
-| `amdzen.thermal=0..3` | Thermal cap source: `0` off, `1` macOS warning, `2` real CPU `Tdie`, `3` auto (default: prefer `Tdie` vs `TjMax`, else macOS) |
-| `amdzen.period=<ms>` | Governor sampling period (default 40) |
+| `amdzen.lpm=-1\|0\|1` | Low Power Mode override (`-1` auto, `0` off, `1` on) |
+| `amdzen.thermal=0..3` | Thermal cap source: `0` off, `1` macOS warning, `2` real CPU `Tdie`, `3` auto (default) |
+| `amdzen.period=<ms>` | Legacy governor sampling period (default `40`) |
 | `amdzen.force=1` | Take control even when a conflicting kext is loaded |
 | `amdzen.smn=1` | Read SMN sensors even when a conflicting kext is loaded (risky) |
-| `amdzen.pstatewrite=1` | Allow editing P-state definitions (FID/DID/VID) through the user client |
-| `amdzen.idle=auto\|0\|1\|2\|3` | CC6 idle hook (see below). `auto` (default): CC6 when the hardware checks pass, otherwise no hook. `0`: never install the hook. `1`: HLT. `2`: MWAIT C1. `3`: CC6 for long idles, MWAIT C1 for short ones |
+| `amdzen.pstatewrite=1` | Allow editing P-state definitions (FID/DID/VID) via user client |
+| `amdzen.idle=auto\|0\|1\|2\|3` | CC6 idle hook: `auto` (default), `0` off, `1` HLT, `2` MWAIT C1, `3` CC6 + MWAIT C1 |
 
-`auto` selects `schedutil` on the legacy backend and `active` on CPPC. On CPUs without CPPC MSRs, including the Ryzen 7 5700X, **CPPC over PCC is on by default** when ACPI discovery and capability checks succeed. No opt-in boot-arg is needed. `-amdzennocppc` retains legacy control on a fresh boot; `-amdzenro` blocks both MSR and PCC writes. Neither option permits legacy control after a PCC enable attempt in the same boot.
-
-The `cppc-pcc` and `cppc-msr` (`active` mode) backends both run the same autonomous native policy adaptively (50 ms while active, 200 ms when quiet): firmware selects frequency inside the requested range (`desired=0`), guided by scheduler urgency, per-CPU idle-derived busy load, AC/battery power (`kern.amdzen.ac_power`), thermal caps (`kern.amdzen.thermal_cap`: defaults to real CPU `Tdie` vs `TjMax` so fake SMBIOS thermal profiles do not falsely throttle desktop CPUs while laptops remain protected even under desktop SMBIOSes) and Low Power Mode (`kern.amdzen.lpm`). At boot, AMDZenPM auto-selects a CPU-specific power profile (`kern.amdzen.profile`: `desktop`, `mobile-perf`, `mobile-eco`, or `workstation`) from real CPUID/brand/core count, tuning EPP, battery aggressiveness, and CC6 threshold independently of SMBIOS. `cppc-pcc` accepts `active`, `performance`, `powersave`, or `none` (neutral autonomous request); legacy governors and P-state editing are unavailable on `cppc-pcc`. On `legacy` Zen 1/2 laptops, battery or LPM automatically softens `schedutil` aggressiveness. Boost `-1` (keep) preserves each CPU’s discovered boot setting. If either SMT sibling had boost disabled, active policy caps their shared maximum at nominal and preparation preserves HWCR.CpbDis. Explicit boost on/off changes CpbDis and the policy ceiling; returning to `-1` restores the boot setting. The native period is independent of `amdzen.period`.
-
-Discovery/capability failures before any observed enable or enable attempt retain legacy policy. Before attempting enable, AMDZenPM sets `AMDZenPM.CPPCEnableMayHaveBeenSent` on the persistent IORegistry root and permanently retains its module, even when the idle hook is off. This conservative latch also covers an enable preflight failure. Once set, a replacement service or module reload without a live Channel remains `cppc-pcc`, degraded and without control writes until reboot; legacy/MSR control cannot resume. Transport/protocol and prerequisite failures quarantine writes with `block_reason=pcc-failed` and a numeric error.
-
-Sleep cancels between every PCC command and phase, drains the single admitted command (transport budget about two seconds, plus scheduling/publication), and keeps the channel mapped. Wake validates enable/autonomy, accepted requests, P0 and CpbDis on every CPU, including partial firmware enablement and governor `none`. Disabled CPUs regain P0 before enable; an already enabled CPU with a lost P0 prerequisite is quarantined. Stop drains work, clears urgency, releases signals, submits a neutral request best-effort when writes remain permitted, then unmaps. Neutral requests use each shared domain’s capability intersection, so aliased SMT registers receive identical values. CPPC is never disabled.
+`auto` selects `schedutil` on legacy P-states and `active` on CPPC. On CPUs without CPPC MSRs (including Ryzen 7 5700X), **CPPC over ACPI PCC is on by default** when discovery and capability checks pass. Both `cppc-pcc` and `cppc-msr` run the same adaptive native policy (50 ms active, 200 ms quiet) guided by scheduler urgency, per-CPU idle-derived busy load, AC/battery power, real CPU `Tdie` thermal headroom, and Low Power Mode.
 
 ### Governor sampling
 
-With an active idle hook, legacy dynamic governors use coherent per-CPU idle accounting by default (`GovIdleSampling`, `amdzen.govidle`, or `kern.amdzen.gov_idle_sampling`). Each CPU's snapshot carries its own timestamp and includes an open idle interval. No new idle exits can mean either fully busy or still idle; the accounted time distinguishes them. Stable requests need no governor IPI; telemetry still samples APERF/MPERF (default every 1 s).
-
-The default governor period remains **40 ms**. Schedutil requests the fastest **allowed** P-state at **60% busy or above**, irrespective of its smoothed frequency estimate (`FastUpPct`, `amdzen.fastup`, or `kern.amdzen.fast_up_pct`; 0 disables fast-up). Below that threshold, idle-derived utilization estimates frequency from the last requested P-state, not measured boost or throttling.
-
-A snapshot retries at most eight times. Invalid accounting or a source change re-primes the affected baselines; fallback uses only real APERF samples from consecutive dynamic ticks. Without a usable pair, requests and governor history are held, not lowered from an unknown sample. Sleep/wake resets both sources. `Sensors.GovSource` reports `idle`, `aperf`, or `hold` (priming/no usable decision).
+With an active idle hook, legacy dynamic governors use coherent per-CPU idle accounting by default (`GovIdleSampling`, `amdzen.govidle`, or `kern.amdzen.gov_idle_sampling`). The default governor period is **40 ms**, and `schedutil` requests the fastest allowed P-state at **60% busy or above** (`FastUpPct`, `amdzen.fastup`, or `kern.amdzen.fast_up_pct`; `0` disables fast-up). `Sensors.GovSource` reports `idle`, `aperf`, or `hold`.
 
 ## Monitoring and runtime control
 
 ```sh
-sysctl kern.amdzen                         # all values
+sysctl kern.amdzen                              # all AMDZenPM values
 sudo sysctl kern.amdzen.governor=ondemand
-sudo sysctl kern.amdzen.boost=0            # -1 = return to the BIOS setting
-sudo sysctl kern.amdzen.limit_slow=1       # slowest allowed P-state index
-sudo sysctl kern.amdzen.idle_mode=2        # idle hook: 0/1 HLT, 2 MWAIT C1, 3 CC6 (-1 = no hook)
-sudo sysctl kern.amdzen.idle_threshold_us=500   # predicted idle length that selects CC6
+sudo sysctl kern.amdzen.boost=0                 # -1 = return to BIOS setting
+sudo sysctl kern.amdzen.limit_slow=1            # slowest allowed P-state index
+sudo sysctl kern.amdzen.idle_mode=2             # 0/1 HLT, 2 MWAIT C1, 3 CC6 (-1 = no hook)
+sudo sysctl kern.amdzen.idle_threshold_us=500   # predicted idle threshold for CC6
+sysctl kern.hv_support kern.amdzenhv            # AMDZenHV status & VM-exit counters
 ioreg -l -w0 -c AMDZenPM | grep -A40 '"Sensors"'
-/usr/bin/log show --last boot --predicate 'eventMessage CONTAINS "AMDZenPM"'   # zsh has a 'log' builtin; or: sudo dmesg | grep AMDZenPM
+/usr/bin/log show --last boot --predicate 'eventMessage CONTAINS "AMDZen"'
 ```
 
-The IORegistry entry `CPUInfo` holds static data: the P-state table, features, CPPC capabilities and topology. The `Sensors` entry is updated once per `TelemetryPeriodMs` (default 1 s).
+For tools, `AMDZenPMUserClient` exposes `AMDZenInfo` and `AMDZenSample` (see [`AMDZenPM/src/AMDZenShared.h`](AMDZenPM/src/AMDZenShared.h)). For other kexts, `AMDZenPM` exports `AMDZenPM_copyInfo()` and `AMDZenPM_copySample()` (`OSBundleCompatibleVersion` `0.0.1`).
 
-PCC diagnostics are `kern.amdzen.pcc_commands`, `pcc_latency_us`, `pcc_last_error`, and `pcc_state`. `cppc_highest`, `cppc_nominal`, `cppc_lowest_nonlinear`, and `cppc_lowest` report CPU0 capabilities; `cppc_min`, `cppc_max`, `cppc_epp`, and `cppc_requests` report the last accepted requests in XNU CPU order. Native signals are `native_ac_power` (`unknown/ac/battery`), `native_thermal` (0 unknown, 1 nominal through 5 emergency), `native_low_power_mode` (`unknown/off/on`), `native_rt_active`, `native_rt_mask`, and `native_urgency_active`. Error values are defined in `ZenPccModel.hpp`; 65536/65537/65538/65539/65540 mean policy/confirmation/interrupted/prerequisite/lifetime-latch failures. A firmware WRITE timeout leaves the actual request uncertain; diagnostics retain the last confirmed request.
+## SMC keys (`AMDZenSMC.kext`)
 
-For tools, the `AMDZenPMUserClient` user client exposes `AMDZenInfo` and `AMDZenSample` (see `AMDZenPM/src/AMDZenShared.h`). Any user can read; only an admin can change settings. For other kernel extensions, AMDZenPM exports `AMDZenPM_copyInfo()` and `AMDZenPM_copySample()` (`OSBundleCompatibleVersion` 0.0.1).
-
-## SMC keys (AMDZenSMC.kext)
-
-`AMDZenSMC.kext` is a VirtualSMC plugin. It publishes AMDZenPM's temperature, power and voltage readings as SMC keys, so iStat Menus, Stats and HWMonitorSMC2 show them like on a real Mac. `make` builds it next to AMDZenPM as `build/AMDZenSMC.kext`.
+`AMDZenSMC.kext` is a VirtualSMC plugin that publishes AMDZenPM telemetry as standard SMC keys so iStat Menus, Stats, and HWMonitorSMC2 read them natively.
 
 | Key | Type | Value | Published when |
 |---|---|---|---|
-| `TC0D` | sp78 | Tdie (Stats' first choice for "CPU") | Tctl readable |
-| `TC0P`, `TC0p` | sp78 | Tctl (there is no board proximity sensor) | Tctl readable |
-| `TCXc` | sp78 | hottest CCD (Tccd), else Tctl | Tctl readable |
-| `TC0c`..`TC7c` | sp78 | the CCD temperature of each core | single-CCD parts only (one CCD sensor, at most 8 cores) |
-| `PCPT`, `PCPR` | sp96 | package power (RAPL) | RAPL |
-| `PCPC`, `PC0C` | sp96 | sum of per-core power | per-core energy MSR readable |
-| `VC0C` | sp3c | Vcore (SVI2), else highest requested per-core VID | SVI2 or C001_0293 |
-| `VCSC` | flt | VSoC (SVI2) | SVI2 reads non-zero |
-| `IC0C` | flt | core current estimate (SVI2) | SVI2 reads non-zero |
+| `TC0D` | `sp78` | Tdie (Stats' first choice for "CPU") | Tctl readable |
+| `TC0P`, `TC0p` | `sp78` | Tctl | Tctl readable |
+| `TCXc` | `sp78` | hottest CCD (Tccd), else Tctl | Tctl readable |
+| `TC0c`..`TC7c` | `sp78` | per-core CCD temperature | single-CCD parts (<= 8 cores) |
+| `PCPT`, `PCPR` | `sp96` | package power (RAPL) | RAPL readable |
+| `PCPC`, `PC0C` | `sp96` | sum of per-core power | per-core energy MSR readable |
+| `VC0C` | `sp3c` | Vcore (SVI2), else highest per-core VID | SVI2 or `C001_0293` |
+| `VCSC` | `flt` | VSoC (SVI2) | SVI2 non-zero |
+| `IC0C` | `flt` | core current estimate (SVI2) | SVI2 non-zero |
 
-- The key set is decided once, when AMDZenPM has finished its hardware discovery, and does not change afterwards. `ioreg -l -w0 -c AMDZenSMC` shows `SMCKeys` and `Status`.
-- No frequency keys: no real Mac has one, and VirtualSMC asks plugins not to invent keys. Frequencies are in AMDZenPM's IORegistry entry, sysctl and user client.
-- Tjmax-relative keys (`TC0E`, `TC0F`, `TCXR`...), `PSTR` (system total) and `PC0R` (12 V input) are not published.
-- Values refresh every 1000 ms (aligned with `TelemetryPeriodMs`). Encoding is integer-only, and an SMC read only copies a pre-encoded value.
-- Multi-CCD parts get `TCXc` but no per-core keys: `AMDZenInfo` has no core-to-CCD map yet.
-
-**Installing (OpenCore `Kernel → Add`, in this order):**
-
-1. `Lilu.kext`
-2. `VirtualSMC.kext`
-3. `AMDZenPM.kext`
-4. `AMDZenSMC.kext` (`MinKernel` 20.0.0)
-
-- Remove `SMCAMDProcessor.kext` (and `AMDRyzenCPUPowerManagement.kext`). `SMCProcessor.kext` is for Intel only and should not be injected either. If `SMCAMDProcessor` is loaded, or `SMCProcessor` actually started (it loads on AMD but its start fails there, which is harmless), AMDZenSMC publishes nothing and its `Status` reads `conflict`: two plugins with the same keys show duplicate rows, and they can free each other's values inside VirtualSMC.
-- Boot-arg `-amdzensmcoff` keeps AMDZenSMC from starting.
-- Once it has handed its keys to VirtualSMC, AMDZenSMC never unloads (VirtualSMC keeps pointers into it), and while it is loaded AMDZenPM cannot be unloaded either. With `-amdzensmcoff` (or a conflict) it registers nothing and may be unloaded, so for AMDZenPM development boot with `-amdzensmcoff`.
-
-The VirtualSMC SDK and Lilu headers that the build needs are vendored in `third_party/` (BSD-3-Clause, see `third_party/README.md`). `make check` also link-checks AMDZenSMC against the VirtualSMC 1.3.9 and Lilu 1.7.3 bundles in `deps/` and the freshly built AMDZenPM, and fails if the binary contains SSE/AVX instructions.
+- Integer-only encoding (verified 0 SSE/AVX/x87/MMX instructions in `make check`), refreshed every 1000 ms.
+- Once keys are registered with VirtualSMC, `AMDZenSMC` stays pinned until reboot (use `-amdzensmcoff` when developing `AMDZenPM`).
 
 ## CC6 idle hook
 
-Without a power-management kext, macOS idles every CPU with `sti; hlt`. On Zen that reaches only the shallow CC1 state. AMDZenPM can install its own idle routine through the kernel's exported `pmKextRegister` interface, so that idle cores enter CC6 (core power-gated).
+Without a power-management kext, macOS idles AMD CPUs with `sti; hlt` (shallow CC1). `AMDZenPM` installs a custom idle routine via `pmKextRegister` so idle cores enter power-gated **CC6**:
 
-- **How it enters CC6:** it reads one I/O port, `CStateAddr + k`. `CStateAddr` comes from MSR C001_0073. The core intercepts that read and runs C-state action CCRk from MSR C001_0296. `k` (1 or 2) is taken from the deepest SystemIO entry of ACPI `_CST` on processor 0 that lies inside the trap window. Without `_CST`, CCR1 is used, or CCR2 if CCR1 has CC6 disabled. CCR0 is never used. The read is done with interrupts masked, like Linux `acpi_idle`, so a wake-up cannot be lost.
-- **Deep or shallow:** each CPU keeps an average of its measured idle lengths. If that average is at least `kern.amdzen.idle_threshold_us` (default 50 µs; personality key `IdleThresholdUs`. Compare settings with `sudo sh tools/idlebench.sh`), the CPU enters CC6. Otherwise it uses MWAIT C1, or HLT when MWAIT is unavailable.
-- **When the hook is installed:** only if all of these hold:
-  - Darwin 20–25.
-  - Not running under a hypervisor.
-  - Control is not blocked (no `-amdzenro`, no conflicting kext).
-  - No other power-management kext class is loaded (`AMDRyzenCPUPowerManagement`, `SMCAMDProcessor`, `AMDCPUSupport`, `AppleIntelCPUPowerManagement`). A second registration would panic the kernel.
-  - The CPU has ARAT and an invariant TSC.
-  - For `auto`: CStateAddr is non-zero and identical on every CPU, HWCR[4] is set, and CC6 is enabled for the chosen CCR. An explicit `amdzen.idle=1|2|3` installs the hook anyway, limited to what the hardware supports.
-- **Cannot be unloaded once installed.** The kernel keeps a pointer to the kext's table, and no exported call removes it. AMDZenPM therefore takes a permanent reference on itself. Stopping the driver only restores the kernel's own HLT idle. **If the system hangs at boot or after wake, disable the hook with `amdzen.idle=0` from the OpenCore boot picker.** If your picker setup cannot edit boot-args, add it to `boot-args` under `NVRAM → Add → 7C436110-AB2A-4BBB-A880-FE41995C9F82` in `config.plist` from another OS (the EFI partition is FAT), or run `nvram boot-args="... amdzen.idle=0"` from Recovery. With `amdzen.idle=0` the kext still reads the C-state MSRs for `CPUInfo`, but it does not evaluate `_CST` and does not install the hook.
-- **Sleep:** before sleep the hook drops to HLT. After wake, it checks HWCR and C001_0073/0296 again on every CPU before restoring MWAIT/CC6. Lost capabilities stay disabled until reboot. Governor sampling baselines are reset so no window spans sleep.
-- **Status:** see `CPUInfo` in the IORegistry. `IdleHook` reads `registered` or gives the reason the hook was not installed. `IdleCC6` reads `ok` or gives the reason CC6 is unavailable. The entry also holds `CStateBaseAddr`, `CStateCfg`, `CStatePolicy`, `IdlePort`, `IdleCcr`, `IdlePortSource` and `AcpiCST` (array of `{Type, Space, Port, Latency}`).
-  - `Sensors` adds `IdleMode`, `CC6Residency_permille`, `C1Residency_permille`, `IdleEntriesDeep`, `IdleEntriesShallow`, `IdleMonitorWakes` and `IdleTimerMigrates` (counts per second).
+- Reads `CStateAddr + k` (from MSR `C001_0073` and ACPI `_CST` / `C001_0296`) with interrupts masked, like Linux `acpi_idle`.
+- Enters CC6 when a core's predicted idle length >= `kern.amdzen.idle_threshold_us` (default `50 µs`; benchmark with `sudo sh tools/idlebench.sh`), otherwise uses MWAIT C1 or HLT.
+- Installed only on Darwin 20–25, bare metal (not under a hypervisor), with ARAT + invariant TSC, no `-amdzenro`, and no conflicting PM kext.
+- Cannot be unloaded once installed. If a machine hangs at boot or wake, disable with `amdzen.idle=0`.
 
-Comparing idle power (leave the machine idle for each step):
+Compare idle power across modes:
 
 ```sh
-sudo sysctl kern.amdzen.idle_mode=1; sleep 30; sysctl kern.amdzen.cores_power_mw kern.amdzen.pkg_power_mw   # HLT (same as no hook)
+sudo sysctl kern.amdzen.idle_mode=1; sleep 30; sysctl kern.amdzen.cores_power_mw kern.amdzen.pkg_power_mw   # HLT
 sudo sysctl kern.amdzen.idle_mode=2; sleep 30; sysctl kern.amdzen.cores_power_mw kern.amdzen.pkg_power_mw   # MWAIT C1
 sudo sysctl kern.amdzen.idle_mode=3; sleep 30; sysctl kern.amdzen.cores_power_mw kern.amdzen.pkg_power_mw   # CC6
 ioreg -l -w0 -c AMDZenPM | grep -E 'CC6Residency|C1Residency|IdleEntries'
 ```
 
-If CC6 works, `cores_power_mw` in mode 3 should be well below the HLT value, and `CC6Residency_permille` should be high on an idle machine. Each value is averaged over one telemetry period.
+## AMD-V (SVM) Hypervisor (`AMDZenHV.kext`)
+
+`AMDZenHV.kext` enables system-wide macOS `Hypervisor.framework` (`kern.hv_support=1`) on AMD Zen CPUs so hypervisor apps (Android Studio AVDs / QEMU HVF, UTM, etc.) run natively on AMD-V (SVM):
+
+- **Zero boot-args required:** enable **SVM Mode** in BIOS, install `AMDZenHV.kext` via `install.sh` or OpenCore `Kernel → Add`, and reboot.
+- **Emergency kill-switch:** add `-amdzenhvoff` to `boot-args` to disable loading completely.
+- **Architecture:** KASLR-verified XNU `hv_task_trap` / `hv_thread_trap` / `hv_callbacks` registration, 4-level AMD Nested Page Tables (NPT), full Intel VMX/VMCS ↔ AMD SVM/VMCB translation, AMD APM §15.15.3 VMCB clean bits, targeted single-CPU `_cpu_interrupt` IPIs, lock-free NPT hot path, and atomic `VmInstance` / `VcpuInstance` teardown refcounting.
+- Full macOS 26.7.3 ABI disassembly and architecture notes: [`docs/research/amd-svm-hv.md`](docs/research/amd-svm-hv.md).
 
 ## Safety design
 
-- Every MSR is probed with `rdmsr_carefully` on every CPU before use. A capability counts only if the read worked on all CPUs. MSRs are written only after that check, because the kernel exports no `wrmsr_carefully`.
-- **HWCR:** only bit 25 (CpbDis) and bit 30 (IRPerfEn) are ever changed.
-- **Delayed start:** hardware initialisation waits, for up to 30 s, until every CPU is online and PCI 00:00.0 has appeared.
-- **Sleep, unload and conflicts:** legacy control returns every thread to P0 before sleep and restores boot boost on stop/conflict. MSR CPPC restores its boot request. PCC follows the drain/check/neutral lifecycle above and never returns to legacy writes after enable. A late conflict atomically revokes native admission and drains an already admitted command outside the work-loop gate before the notification handoff completes. No command is admitted afterward.
-- **P-state editing:**
-  - It is off unless `amdzen.pstatewrite=1` is set.
-  - It is supported only on SVI2 parts in family 17h/19h.
-  - Allowed range: 400 to 6000 MHz and 700 to 1450 mV, with only valid DIDs.
-  - P0 can be edited only when HWCR[21] LockTscToCurrentP0 is set.
+- Every MSR is probed with `rdmsr_carefully` across all online CPUs before use; writes happen only after all-CPU verification.
+- **HWCR:** only bit 25 (`CpbDis`) and bit 30 (`IRPerfEn`) are ever touched.
+- **P-state editing:** disabled unless `amdzen.pstatewrite=1` is set; restricted to SVI2 family 17h/19h within 400–6000 MHz and 700–1450 mV.
+- **Public KPIs only:** `AMDZenPM` and `AMDZenHV` link exclusively against public Apple KPIs (offline-checked by `tools/linkcheck.sh`).
 
-## Not done yet
+## Build from source
 
-- **CC6 idle hook:** booted and measured on a Ryzen 7 5700X (with MWAIT monitor-write wakeup, `rtcDeadline` timer migration, and CPPC preferred-core routing; 87.5% idle CC6 residency, 0 latency vetoes). Sleep/wake with the hook active is not yet tested. Its `pmDispatch_t` layout is checked only for Darwin 20–25.
-- **PCC hardware validation:** booted and verified on a Ryzen 7 5700X (macOS 26 / Darwin 25.6.0) with live ACPI PCC discovery, autonomous CPPC/EPP policy, and preferred-core selection. Sleep/wake and native thermal/LPM transitions remain to be verified across additional Zen hardware. See `docs/research/native-policy.md` for signal limits and [native-integration-fixes.md](docs/research/native-integration-fixes.md) for offline integration notes.
-- **`zenctl` command-line tool**
-- **SVI3 telemetry (Zen4/Zen5):** no public description exists.
+Requires Xcode (macOS SDK) and clang; no Xcode project file is needed.
 
-## AMD-V (SVM) Hypervisor (`AMDZenHV.kext`)
+```sh
+make          # build/AMDZenPM.kext, build/AMDZenSMC.kext, build/AMDZenHV.kext (ad-hoc signed)
+make check    # offline KernelCollection link check (tools/linkcheck.sh) + no-SSE check for AMDZenSMC
+make test     # host unit tests under ASan/UBSan (use BUILD=/tmp/amdzen_tests on noexec volumes)
+make release  # package build/AMDZen-<version>.zip for GitHub Releases
+```
 
-`AMDZenHV.kext` provides system-wide macOS `Hypervisor.framework` support on AMD Zen CPUs (Android Studio / QEMU HVF, UTM, etc.) by attaching a native AMD-V (SVM) + 4-level Nested Page Tables (NPT) + Intel VMX/VMCS ↔ AMD SVM/VMCB translation backend directly to XNU's `hv_task_trap` / `hv_thread_trap` / `hv_callbacks` interface and publishing `kern.hv_support=1`. Verified booting Android 17 QPR2 (`Pixel 10 Pro`, 16KB page size, Play Store) on macOS 26.7.3 (Ryzen 7 5700X). Full macOS 26.7.3 ABI disassembly and architecture notes are in [docs/research/amd-svm-hv.md](docs/research/amd-svm-hv.md).
+| Path | Contents |
+|---|---|
+| `AMDZenPM/` | Power management, CPPC/PCC, CC6 idle hook, sensors, user client |
+| `AMDZenSMC/` | VirtualSMC sensor plugin (vendored SDK headers in `third_party/`, BSD-3-Clause) |
+| `AMDZenHV/` | Native AMD-V (SVM) + NPT + VMCS↔VMCB `Hypervisor.framework` backend |
+| `install.sh` | Interactive OpenCore installer / updater CLI (fetches prebuilt GitHub Releases) |
+| `tests/` | Host unit & integration test suites (ASan + UBSan) |
+| `tools/` | `linkcheck.sh` offline linker check and `idlebench.sh` CC6 benchmark |
+| `docs/research/` | Register references, native policy notes, and AMD SVM Hypervisor ABI research |
 
-- **Build & verify:** `make` builds `build/AMDZenHV.kext` (ad-hoc signed), `make test` runs host unit tests (`test_npt`, `test_svm_vmcs` under ASan/UBSan), and `make check` runs `tools/linkcheck.sh` against the installed macOS KernelCollections (zero external kext dependencies).
-- **Installing (OpenCore):**
-  1. Enable **SVM Mode** in BIOS.
-  2. Run the interactive installer (`curl -fsSL https://raw.githubusercontent.com/Dino-VN/AMDZen/main/install.sh | bash`), or manually copy `build/AMDZenHV.kext` to `EFI/OC/Kexts` and add it to `Kernel → Add` (`MinKernel` 20.0.0; does not require Lilu or any boot-args).
-  3. Reboot and verify `sysctl kern.hv_support kern.amdzenhv` reports `kern.hv_support: 1` and `kern.amdzenhv.status: active`.
-  4. **Emergency kill-switch (optional):** add `-amdzenhvoff` to `boot-args` to disable loading completely.
+## Support
+
+I work on this in my free time and test on my own hardware. If the kexts are
+useful to you, you can support the project on Ko-fi:
+<https://ko-fi.com/dinovn>

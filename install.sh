@@ -1,22 +1,34 @@
 #!/usr/bin/env bash
 #
-# AMDZen Interactive Installer / Updater CLI (macOS x86_64)
+# AMDZen Interactive Installer / Updater CLI for OpenCore (macOS x86_64)
 #
 # One-line usage (fetches prebuilt .kext bundles from GitHub Releases):
 #   curl -fsSL https://raw.githubusercontent.com/Dino-VN/AMDZen/main/install.sh | bash
 #
-# Optional CLI flags:
-#   --version <tag>   Fetch a specific release tag (default: latest)
-#   --oc-dir <path>   Use a specific OpenCore directory (e.g. /Volumes/EFI/EFI/OC)
-#   --status          Print live kext / HV status and exit
+# Uses only built-in macOS tools (bash, curl, unzip, diskutil, nvram,
+# osascript JXA, PlistBuddy, plutil) — works without Xcode / Command Line Tools.
+#
+# Options:
+#   --version <tag>   Fetch a specific GitHub Release tag (default: latest)
+#   --efi <dir>       Use EFI root containing EFI/OC (e.g. /Volumes/EFI)
+#   --oc-dir <path>   Use OpenCore directory directly (e.g. /Volumes/EFI/EFI/OC)
+#   --dry-run         Show what would change without modifying EFI or config.plist
+#   --force           Reinstall even if EFI already has the same version
+#   --yes, -y         Apply changes without asking for confirmation
+#   --status          Print live AMDZenPM / AMDZenSMC / AMDZenHV status and exit
 #   -h, --help        Show help
 #
 set -euo pipefail
 
 REPO="${AMDZEN_REPO:-Dino-VN/AMDZen}"
 API_BASE="https://api.github.com/repos/${REPO}"
+PB="/usr/libexec/PlistBuddy"
+
 REQUESTED_VERSION=""
 PRESET_OC_DIR=""
+DRY_RUN=0
+FORCE=0
+ASSUME_YES=0
 ACTION=""
 
 # ---- ANSI Styling ----
@@ -26,17 +38,16 @@ if [[ -t 1 ]] || [[ -w /dev/tty ]]; then
     RED=$'\033[31m'
     GREEN=$'\033[32m'
     YELLOW=$'\033[33m'
-    BLUE=$'\033[34m'
     CYAN=$'\033[36m'
     RESET=$'\033[0m'
 else
-    BOLD="" DIM="" RED="" GREEN="" YELLOW="" BLUE="" CYAN="" RESET=""
+    BOLD="" DIM="" RED="" GREEN="" YELLOW="" CYAN="" RESET=""
 fi
 
-info()  { printf '%s[INFO]%s %s\n'  "$CYAN"   "$RESET" "$*"; }
-ok()    { printf '%s[OK]%s   %s\n'  "$GREEN"  "$RESET" "$*"; }
-warn()  { printf '%s[WARN]%s %s\n'  "$YELLOW" "$RESET" "$*"; }
-err()   { printf '%s[ERR]%s  %s\n'  "$RED"    "$RESET" "$*" >&2; }
+info() { printf '%s==>%s %s\n'   "$BOLD$CYAN" "$RESET" "$*"; }
+ok()   { printf '  %s✓%s %s\n'   "$GREEN"     "$RESET" "$*"; }
+warn() { printf '  %s!%s %s\n'   "$YELLOW"    "$RESET" "$*"; }
+err()  { printf '%serror:%s %s\n' "$RED"      "$RESET" "$*" >&2; }
 
 # ---- Cleanup State ----
 TMP_DIR=""
@@ -73,29 +84,33 @@ prompt_read() {
 
 prompt_yn() {
     local msg="$1"
-    local def="${2:-y}"
-    local hint="[Y/n]"
-    [[ "$def" == "n" ]] && hint="[y/N]"
+    local def="${2:-n}"
+    if (( ASSUME_YES == 1 )); then
+        return 0
+    fi
+    local hint="[y/N]"
+    [[ "$def" == "y" ]] && hint="[Y/n]"
     local ans=""
-    prompt_read ans "${msg} ${hint}: " "$def"
+    prompt_read ans "${msg} ${hint} " "$def"
     case "$ans" in
-        [yY]|[yY][eE][sS]) return 0 ;;
+        [yY]|[yY][eE][sS]|[cC]) return 0 ;;
         *) return 1 ;;
     esac
 }
 
 require_tools() {
     local missing=()
-    for cmd in curl unzip python3 diskutil plutil; do
+    for cmd in curl unzip diskutil osascript plutil; do
         command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
     done
+    [[ -x "$PB" ]] || missing+=("PlistBuddy")
     if (( ${#missing[@]} > 0 )); then
         err "Missing required macOS tool(s): ${missing[*]}"
         exit 1
     fi
 }
 
-# ---- System & Status Helpers ----
+# ---- System & Kext Helpers ----
 loaded_kext_version() {
     local bid="$1"
     local line=""
@@ -109,10 +124,45 @@ loaded_kext_version() {
     fi
 }
 
+bundle_version() {
+    local kpath="$1"
+    if [[ -f "${kpath}/Contents/Info.plist" ]]; then
+        "$PB" -c 'Print :CFBundleShortVersionString' "${kpath}/Contents/Info.plist" 2>/dev/null || \
+        "$PB" -c 'Print :CFBundleVersion' "${kpath}/Contents/Info.plist" 2>/dev/null || true
+    fi
+}
+
+ver_lt() {
+    [[ "$1" == "$2" ]] && return 1
+    [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | head -n 1)" == "$1" ]]
+}
+
+detect_booted_efi_dev() {
+    local hd=""
+    hd="$(nvram 4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102:boot-path 2>/dev/null | \
+        grep -oE 'HD\([0-9]+,(GPT|MBR),[^,]+,0x[0-9A-Fa-f]+,0x[0-9A-Fa-f]+\)' | head -n 1 || true)"
+    [[ -z "$hd" ]] && return 1
+    hd="${hd#HD(}"; hd="${hd%)}"
+    local _p scheme sig start size
+    IFS=, read -r _p scheme sig start size <<< "$hd"
+    if [[ "$scheme" == "GPT" ]]; then
+        local d inf
+        for d in $(diskutil list | grep -oE 'disk[0-9]+s[0-9]+$'); do
+            inf="$(diskutil info "$d" 2>/dev/null || true)"
+            if grep -qi "Partition UUID: *${sig}" <<< "$inf"; then
+                echo "$d"
+                return 0
+            fi
+        done
+    fi
+    return 1
+}
+
 print_banner() {
-    local cpu macos hv_sup hv_st pm_ver smc_ver hv_ver
+    local cpu macos build hv_sup hv_st pm_ver smc_ver hv_ver
     cpu="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo 'Unknown CPU')"
     macos="$(sw_vers -productVersion 2>/dev/null || echo 'Unknown macOS')"
+    build="$(sw_vers -buildVersion 2>/dev/null || echo '')"
     hv_sup="$(sysctl -n kern.hv_support 2>/dev/null || echo '0')"
     hv_st="$(sysctl -n kern.amdzenhv.status 2>/dev/null || echo 'unloaded')"
     pm_ver="$(loaded_kext_version com.dinovn.AMDZenPM)"
@@ -123,7 +173,7 @@ print_banner() {
     printf '%s  AMDZen Interactive Installer & Updater%s  (%s)\n' "$BOLD" "$RESET" "$REPO"
     printf '%s============================================================%s\n' "$BOLD$CYAN" "$RESET"
     printf '  CPU       : %s\n' "$cpu"
-    printf '  macOS     : %s (%s)\n' "$macos" "$(uname -m)"
+    printf '  macOS     : %s (%s, %s)\n' "$macos" "$build" "$(uname -m)"
     if [[ -n "$pm_ver" ]]; then
         printf '  AMDZenPM  : %sloaded v%s%s\n' "$GREEN" "$pm_ver" "$RESET"
     else
@@ -147,7 +197,8 @@ show_detailed_status() {
     echo ""
     if sysctl kern.amdzen >/dev/null 2>&1; then
         printf '%sAMDZenPM sysctl:%s\n' "$BOLD" "$RESET"
-        sysctl kern.amdzen.governor kern.amdzen.profile kern.amdzen.boost kern.amdzen.idle_mode 2>/dev/null || true
+        sysctl kern.amdzen.governor kern.amdzen.profile kern.amdzen.boost kern.amdzen.idle_mode \
+               kern.amdzen.cores_power_mw kern.amdzen.pkg_power_mw 2>/dev/null || true
     fi
     if sysctl kern.amdzenhv >/dev/null 2>&1; then
         printf '\n%sAMDZenHV sysctl:%s\n' "$BOLD" "$RESET"
@@ -155,64 +206,61 @@ show_detailed_status() {
     fi
 }
 
-# ---- GitHub Releases Download (Prebuilt .zip only) ----
+# ---- GitHub Releases Download (Prebuilt .zip only, zero python) ----
 RELEASE_TAG=""
 RELEASE_ASSET_NAME=""
 RELEASE_ASSET_URL=""
 EXTRACTED_DIR=""
 
-fetch_release_zips() {
+fetch_release_zip() {
     local api_url="${API_BASE}/releases/latest"
     if [[ -n "$REQUESTED_VERSION" ]]; then
         api_url="${API_BASE}/releases/tags/${REQUESTED_VERSION}"
     fi
 
-    info "Fetching release metadata from GitHub (${REPO})..."
-    local json=""
-    if ! json="$(curl -fsSL -H 'Accept: application/vnd.github+json' "$api_url")"; then
+    info "Fetching prebuilt release from GitHub (${REPO})..."
+    [[ -z "$TMP_DIR" ]] && TMP_DIR="$(mktemp -d /tmp/amdzen-install.XXXXXX)"
+    local json_file="${TMP_DIR}/release.json"
+    if ! curl -fsSL -H 'Accept: application/vnd.github+json' "$api_url" -o "$json_file"; then
         err "Failed to query GitHub Releases at ${api_url}"
         return 1
     fi
 
     local parsed=""
-    if ! parsed="$(python3 -c '
-import json, sys
-data = json.load(sys.stdin)
-tag = data.get("tag_name", "")
-assets = data.get("assets", [])
-zips = [a for a in assets if a.get("name", "").endswith(".zip")]
-if not zips:
-    sys.exit(2)
-# Prefer AMDZen-*.zip if multiple zips exist
-preferred = [a for a in zips if a["name"].startswith("AMDZen-") or a["name"].startswith("AMDZenPM-")]
-pick = preferred[0] if preferred else zips[0]
-print(tag)
-print(pick["name"])
-print(pick["browser_download_url"])
-' <<< "$json")"; then
+    if ! parsed="$(osascript -l JavaScript - "$json_file" << 'JXA'
+ObjC.import('Foundation');
+function run(argv) {
+  const data = $.NSData.dataWithContentsOfFile(argv[0]);
+  const str = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+  const rel = JSON.parse(ObjC.unwrap(str));
+  const tag = rel.tag_name || '';
+  const assets = (rel.assets || []).filter(a => (a.name || '').endsWith('.zip'));
+  if (!assets.length) throw 'no-zip-asset';
+  const pick = assets.find(a => a.name.startsWith('AMDZen-') || a.name.startsWith('AMDZenPM-')) || assets[0];
+  return [tag, pick.name, pick.browser_download_url].join('\n');
+}
+JXA
+    )"; then
         err "No prebuilt .zip asset found in GitHub Release (${api_url})."
         return 1
     fi
 
-    RELEASE_TAG="$(echo "$parsed" | sed -n '1p')"
-    RELEASE_ASSET_NAME="$(echo "$parsed" | sed -n '2p')"
-    RELEASE_ASSET_URL="$(echo "$parsed" | sed -n '3p')"
+    RELEASE_TAG="$(printf '%s\n' "$parsed" | sed -n '1p')"
+    RELEASE_ASSET_NAME="$(printf '%s\n' "$parsed" | sed -n '2p')"
+    RELEASE_ASSET_URL="$(printf '%s\n' "$parsed" | sed -n '3p')"
+    ok "Release ${BOLD}${RELEASE_TAG}${RESET} (${RELEASE_ASSET_NAME})"
 
-    ok "Found release ${BOLD}${RELEASE_TAG}${RESET} (${RELEASE_ASSET_NAME})"
-
-    [[ -z "$TMP_DIR" ]] && TMP_DIR="$(mktemp -d /tmp/amdzen-install.XXXXXX)"
     local zip_path="${TMP_DIR}/${RELEASE_ASSET_NAME}"
     EXTRACTED_DIR="${TMP_DIR}/extracted"
     rm -rf "$EXTRACTED_DIR"
     mkdir -p "$EXTRACTED_DIR"
 
-    info "Downloading ${RELEASE_ASSET_URL}..."
+    info "Downloading ${RELEASE_ASSET_NAME}..."
     if ! curl -fL --progress-bar "$RELEASE_ASSET_URL" -o "$zip_path"; then
         err "Download failed."
         return 1
     fi
 
-    info "Extracting ${RELEASE_ASSET_NAME}..."
     unzip -q -o "$zip_path" -d "$EXTRACTED_DIR"
     return 0
 }
@@ -230,47 +278,69 @@ select_opencore_dir() {
         return 0
     fi
 
+    local booted_dev=""
+    booted_dev="$(detect_booted_efi_dev || true)"
+
+    [[ -z "$TMP_DIR" ]] && TMP_DIR="$(mktemp -d /tmp/amdzen-install.XXXXXX)"
+    local disk_plist="${TMP_DIR}/disks.plist"
+    diskutil list -plist > "$disk_plist"
+
     local efi_list=""
-    efi_list="$(python3 - << 'PY'
-import plistlib, subprocess, sys
-out = subprocess.check_output(["diskutil", "list", "-plist"])
-pl = plistlib.loads(out)
-found = []
-for disk in pl.get("AllDisksAndPartitions", []):
-    for part in disk.get("Partitions", []):
-        ct = part.get("Content", "")
-        if ct in ("EFI", "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"):
-            dev = part.get("DeviceIdentifier", "")
-            sz = part.get("Size", 0)
-            mp = part.get("MountPoint", "")
-            vol = part.get("VolumeName", "EFI")
-            found.append((dev, vol, sz // (1024 * 1024), mp))
-for idx, (dev, vol, mb, mp) in enumerate(found, 1):
-    mp_str = f"mounted at {mp}" if mp else "unmounted"
-    print(f"{idx}|{dev}|{vol}|{mb}MB|{mp}|{mp_str}")
-PY
+    efi_list="$(osascript -l JavaScript - "$disk_plist" "$booted_dev" << 'JXA'
+ObjC.import('Foundation');
+function run(argv) {
+  const pl = ObjC.deepUnwrap($.NSDictionary.dictionaryWithContentsOfFile(argv[0]));
+  const booted = argv[1] || '';
+  const rows = [];
+  for (const disk of (pl.AllDisksAndPartitions || [])) {
+    for (const part of (disk.Partitions || [])) {
+      const ct = part.Content || '';
+      if (ct === 'EFI' || ct === 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B') {
+        const dev = part.DeviceIdentifier || '';
+        const vol = part.VolumeName || 'EFI';
+        const mb = Math.floor((part.Size || 0) / (1024 * 1024));
+        const mp = part.MountPoint || '';
+        const isBoot = (dev === booted) ? 1 : 0;
+        rows.push({ dev, vol, mb, mp, isBoot });
+      }
+    }
+  }
+  // Put OpenCore booted EFI first
+  rows.sort((a, b) => b.isBoot - a.isBoot);
+  return rows.map((r, i) => `${i + 1}|${r.dev}|${r.vol}|${r.mb}MB|${r.mp}|${r.isBoot}`).join('\n');
+}
+JXA
 )"
 
     printf '\n%sSelect OpenCore EFI target:%s\n' "$BOLD" "$RESET"
     local devs=() mps=()
     local i=0
-    while IFS='|' read -r idx dev vol sz mp mp_str; do
+    while IFS='|' read -r _idx dev vol sz mp is_boot; do
         [[ -z "$dev" ]] && continue
         i=$((i + 1))
         devs+=("$dev")
         mps+=("$mp")
-        printf '  %s%d)%s /dev/%s (%s, %s, %s)\n' "$CYAN" "$i" "$RESET" "$dev" "$vol" "$sz" "$mp_str"
+        local mp_str="unmounted"
+        [[ -n "$mp" ]] && mp_str="mounted at ${mp}"
+        local boot_tag=""
+        [[ "$is_boot" == "1" ]] && boot_tag=" ${GREEN}[OpenCore booted]${RESET}"
+        printf '  %s%d)%s /dev/%s (%s, %s, %s)%s\n' "$CYAN" "$i" "$RESET" "$dev" "$vol" "$sz" "$mp_str" "$boot_tag"
     done <<< "$efi_list"
     printf '  %sc)%s Enter custom EFI/OC directory path\n' "$CYAN" "$RESET"
 
-    local choice=""
     local def="1"
     (( i == 0 )) && def="c"
-    prompt_read choice "Choose target [${def}]: " "$def"
+    local choice=""
+    if (( ASSUME_YES == 1 && i > 0 )); then
+        choice="1"
+    else
+        prompt_read choice "Choose target [${def}]: " "$def"
+    fi
 
     if [[ "$choice" == "c" || "$choice" == "C" ]]; then
         local custom=""
         prompt_read custom "Path to EFI/OC directory: " ""
+        custom="${custom/#\~/$HOME}"
         if [[ -z "$custom" || ! -f "${custom}/config.plist" ]]; then
             err "config.plist not found in '${custom}'"
             return 1
@@ -294,11 +364,7 @@ PY
             return 1
         fi
         MOUNTED_EFI_DEV="$chosen_dev"
-        chosen_mp="$(python3 -c '
-import plistlib, subprocess, sys
-pl = plistlib.loads(subprocess.check_output(["diskutil", "info", "-plist", sys.argv[1]]))
-print(pl.get("MountPoint", ""))
-' "$chosen_dev")"
+        chosen_mp="$(diskutil info "$chosen_dev" | sed -n 's/^ *Mount Point: *//p')"
     fi
 
     if [[ -z "$chosen_mp" || ! -f "${chosen_mp}/EFI/OC/config.plist" ]]; then
@@ -307,199 +373,217 @@ print(pl.get("MountPoint", ""))
     fi
 
     SELECTED_OC_DIR="${chosen_mp}/EFI/OC"
-    ok "Using OpenCore directory: ${SELECTED_OC_DIR}"
+    ok "Using OpenCore EFI: ${SELECTED_OC_DIR}"
     return 0
 }
 
-# ---- OpenCore config.plist Update Engine (Python plistlib) ----
-update_opencore_plist() {
-    local mode="$1" # install | uninstall
-    local oc_dir="$2"
-    shift 2
-    local kexts=("$@")
-    local cfg="${oc_dir}/config.plist"
-    local ts
-    ts="$(date +%Y%m%d-%H%M%S)"
-    local backup="${oc_dir}/config.plist.amdzen.bak.${ts}"
-
-    cp "$cfg" "$backup"
-    ok "Backed up config.plist -> $(basename "$backup")"
-
-    if ! python3 - "$mode" "$cfg" "${kexts[@]}" << 'PY'
-import plistlib, sys
-
-mode = sys.argv[1]
-cfg_path = sys.argv[2]
-selected = sys.argv[3:]
-
-META = {
-    "AMDZenPM.kext": {
-        "BundlePath": "AMDZenPM.kext",
-        "ExecutablePath": "Contents/MacOS/AMDZenPM",
-        "PlistPath": "Contents/Info.plist",
-        "Comment": "AMD Zen CPU power management and sensors (AMDZenPM)",
-        "MinKernel": "20.0.0",
-        "MaxKernel": "",
-        "Arch": "x86_64",
-        "Enabled": True,
-    },
-    "AMDZenSMC.kext": {
-        "BundlePath": "AMDZenSMC.kext",
-        "ExecutablePath": "Contents/MacOS/AMDZenSMC",
-        "PlistPath": "Contents/Info.plist",
-        "Comment": "VirtualSMC sensor plugin for AMDZenPM (AMDZenSMC)",
-        "MinKernel": "20.0.0",
-        "MaxKernel": "",
-        "Arch": "x86_64",
-        "Enabled": True,
-    },
-    "AMDZenHV.kext": {
-        "BundlePath": "AMDZenHV.kext",
-        "ExecutablePath": "Contents/MacOS/AMDZenHV",
-        "PlistPath": "Contents/Info.plist",
-        "Comment": "Native AMD-V (SVM) Hypervisor.framework backend (AMDZenHV)",
-        "MinKernel": "20.0.0",
-        "MaxKernel": "",
-        "Arch": "x86_64",
-        "Enabled": True,
-    },
-}
-
-CONFLICTS = {
-    "AMDRyzenCPUPowerManagement.kext",
-    "SMCAMDProcessor.kext",
-}
-
-with open(cfg_path, "rb") as f:
-    pl = plistlib.load(f)
-
-kernel = pl.setdefault("Kernel", {})
-add_list = kernel.setdefault("Add", [])
-
-if mode == "uninstall":
-    before = len(add_list)
-    add_list[:] = [e for e in add_list if e.get("BundlePath") not in selected]
-    removed = before - len(add_list)
-    print(f"Removed {removed} Kernel->Add entry(ies) from config.plist")
-else:
-    # Remove any existing entries for selected kexts so we re-insert in clean load order
-    existing_by_bp = {e.get("BundlePath"): e for e in add_list}
-    add_list[:] = [e for e in add_list if e.get("BundlePath") not in selected]
-
-    # Find safe insertion index: after Lilu.kext and VirtualSMC.kext if present
-    insert_idx = len(add_list)
-    anchor_idx = -1
-    for i, e in enumerate(add_list):
-        bp = e.get("BundlePath", "")
-        if bp in ("Lilu.kext", "VirtualSMC.kext", "AMDZenPM.kext"):
-            anchor_idx = i
-    if anchor_idx >= 0:
-        insert_idx = anchor_idx + 1
-
-    # Maintain deterministic order: AMDZenPM -> AMDZenSMC -> AMDZenHV
-    order = ["AMDZenPM.kext", "AMDZenSMC.kext", "AMDZenHV.kext"]
-    ordered_sel = [k for k in order if k in selected] + [k for k in selected if k not in order]
-
-    for k in ordered_sel:
-        entry = dict(META.get(k, {
-            "BundlePath": k,
-            "ExecutablePath": f"Contents/MacOS/{k[:-5]}",
-            "PlistPath": "Contents/Info.plist",
-            "Comment": k,
-            "MinKernel": "20.0.0",
-            "MaxKernel": "",
-            "Arch": "x86_64",
-            "Enabled": True,
-        }))
-        # Preserve custom Comment/MinKernel if user already had an entry
-        if k in existing_by_bp:
-            old = existing_by_bp[k]
-            if old.get("Comment"):
-                entry["Comment"] = old["Comment"]
-        add_list.insert(insert_idx, entry)
-        insert_idx += 1
-
-    # Warn about conflicting legacy AMD power kexts if installing AMDZenPM/SMC
-    if "AMDZenPM.kext" in ordered_sel or "AMDZenSMC.kext" in ordered_sel:
-        for e in add_list:
-            if e.get("BundlePath") in CONFLICTS and e.get("Enabled", False):
-                print(f"CONFLICT:{e.get('BundlePath')}")
-
-    # Check if legacy -amdzenhvprobe boot-arg is present (no longer needed!)
-    nvram_add = pl.get("NVRAM", {}).get("Add", {})
-    apple_guid = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
-    boot_args = nvram_add.get(apple_guid, {}).get("boot-args", "")
-    if isinstance(boot_args, str) and "-amdzenhvprobe" in boot_args.split():
-        print("LEGACY_PROBE_ARG")
-
-with open(cfg_path, "wb") as f:
-    plistlib.dump(pl, f, fmt=plistlib.FMT_XML, sort_keys=False)
-PY
-    then
-        err "Failed to update config.plist; restoring backup."
-        cp "$backup" "$cfg"
+check_opencore_vault() {
+    local cfg="$1"
+    local vault=""
+    vault="$("$PB" -c 'Print :Misc:Security:Vault' "$cfg" 2>/dev/null || echo "Optional")"
+    if [[ "$vault" != "Optional" ]]; then
+        err "Misc -> Security -> Vault is '${vault}'. Editing config.plist would break boot. Set Vault to Optional first."
         return 1
     fi
-
     if ! plutil -lint "$cfg" >/dev/null 2>&1; then
-        err "config.plist validation failed; restoring backup!"
-        cp "$backup" "$cfg"
+        err "Existing config.plist is not a valid plist."
         return 1
     fi
     return 0
 }
 
-remove_legacy_probe_bootarg() {
-    local cfg="$1"
-    python3 - "$cfg" << 'PY'
-import plistlib, sys
-cfg = sys.argv[1]
-with open(cfg, "rb") as f:
-    pl = plistlib.load(f)
-guid = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
-nv = pl.get("NVRAM", {}).get("Add", {}).get(guid, {})
-ba = nv.get("boot-args", "")
-if isinstance(ba, str):
-    parts = [p for p in ba.split() if p != "-amdzenhvprobe"]
-    nv["boot-args"] = " ".join(parts)
-    with open(cfg, "wb") as f:
-        plistlib.dump(pl, f, fmt=plistlib.FMT_XML, sort_keys=False)
-PY
-    ok "Removed obsolete -amdzenhvprobe from boot-args (AMDZenHV activates automatically; -amdzenhvoff remains available as kill-switch)."
+# ---- OpenCore config.plist Plan & Update Engine (JXA — zero python) ----
+write_config_jxa() {
+    [[ -z "$TMP_DIR" ]] && TMP_DIR="$(mktemp -d /tmp/amdzen-install.XXXXXX)"
+    cat > "${TMP_DIR}/oc_config.js" << 'JXA'
+ObjC.import('Foundation');
+
+function loadPlist(p) {
+  const d = $.NSData.dataWithContentsOfFile(p);
+  if (!d || d.isNil()) return null;
+  return $.NSPropertyListSerialization.propertyListWithDataOptionsFormatError(d, 2, null, null);
+}
+function ustr(o) { return (o && !o.isNil()) ? ObjC.unwrap(o) : ''; }
+function ubool(o) { return (o && !o.isNil()) ? Boolean(o.boolValue) : false; }
+
+function makeEntry(bp, exe, comment, minK) {
+  const e = $.NSMutableDictionary.dictionary;
+  e.setObjectForKey($('x86_64'), 'Arch');
+  e.setObjectForKey($(bp), 'BundlePath');
+  e.setObjectForKey($(comment), 'Comment');
+  e.setObjectForKey($.NSNumber.numberWithBool(true), 'Enabled');
+  e.setObjectForKey($(exe), 'ExecutablePath');
+  e.setObjectForKey($(''), 'MaxKernel');
+  e.setObjectForKey($(minK), 'MinKernel');
+  e.setObjectForKey($('Contents/Info.plist'), 'PlistPath');
+  return e;
 }
 
-disable_conflicting_kexts() {
-    local cfg="$1"
-    python3 - "$cfg" << 'PY'
-import plistlib, sys
-cfg = sys.argv[1]
-conflicts = {"AMDRyzenCPUPowerManagement.kext", "SMCAMDProcessor.kext"}
-with open(cfg, "rb") as f:
-    pl = plistlib.load(f)
-for e in pl.get("Kernel", {}).get("Add", []):
-    if e.get("BundlePath") in conflicts and e.get("Enabled", False):
-        e["Enabled"] = False
-with open(cfg, "wb") as f:
-    plistlib.dump(pl, f, fmt=plistlib.FMT_XML, sort_keys=False)
-PY
-    ok "Disabled conflicting legacy AMD kext(s) in config.plist."
+const META = {
+  'AMDZenPM.kext': {
+    exe: 'Contents/MacOS/AMDZenPM',
+    comment: 'AMD Zen CPU power management and sensors (AMDZenPM)',
+    minK: '20.0.0',
+  },
+  'AMDZenSMC.kext': {
+    exe: 'Contents/MacOS/AMDZenSMC',
+    comment: 'VirtualSMC sensor plugin for AMDZenPM (AMDZenSMC)',
+    minK: '20.0.0',
+  },
+  'AMDZenHV.kext': {
+    exe: 'Contents/MacOS/AMDZenHV',
+    comment: 'Native AMD-V (SVM) Hypervisor.framework backend (AMDZenHV)',
+    minK: '20.0.0',
+  },
+};
+
+const CONFLICTS = [
+  'AMDRyzenCPUPowerManagement.kext',
+  'SMCAMDProcessor.kext',
+];
+
+function run(argv) {
+  // argv: [cfgPath, mode(plan|write|uninstall), disableConflicts(0|1), cleanProbe(0|1), kext1, kext2, ...]
+  const cfgPath = argv[0];
+  const mode = argv[1];
+  const disableConflicts = argv[2] === '1';
+  const cleanProbe = argv[3] === '1';
+  const selected = argv.slice(4);
+
+  const pl = loadPlist(cfgPath);
+  if (!pl || pl.isNil()) throw 'cannot read ' + cfgPath;
+
+  let kernel = pl.objectForKey('Kernel');
+  if (!kernel || kernel.isNil()) { kernel = $.NSMutableDictionary.dictionary; pl.setObjectForKey(kernel, 'Kernel'); }
+  let add = kernel.objectForKey('Add');
+  if (!add || add.isNil()) { add = $.NSMutableArray.array; kernel.setObjectForKey(add, 'Add'); }
+
+  const out = [];
+
+  if (mode === 'uninstall') {
+    for (let i = add.count - 1; i >= 0; i--) {
+      const bp = ustr(add.objectAtIndex(i).objectForKey('BundlePath'));
+      if (selected.includes(bp)) {
+        add.removeObjectAtIndex(i);
+        out.push('REMOVE:' + bp);
+      }
+    }
+  } else {
+    const existing = {};
+    let hasLilu = false, hasVsmc = false;
+    for (let i = 0; i < add.count; i++) {
+      const item = add.objectAtIndex(i);
+      const bp = ustr(item.objectForKey('BundlePath'));
+      existing[bp] = item;
+      if (bp === 'Lilu.kext' && ubool(item.objectForKey('Enabled'))) hasLilu = true;
+      if (bp === 'VirtualSMC.kext' && ubool(item.objectForKey('Enabled'))) hasVsmc = true;
+    }
+
+    // Check dependencies for AMDZenSMC
+    if (selected.includes('AMDZenSMC.kext')) {
+      if (!hasLilu) out.push('WARN:AMDZenSMC.kext requires Lilu.kext enabled in Kernel -> Add');
+      if (!hasVsmc) out.push('WARN:AMDZenSMC.kext requires VirtualSMC.kext enabled in Kernel -> Add');
+    }
+
+    // Check / disable conflicting legacy AMD power kexts
+    if (selected.includes('AMDZenPM.kext') || selected.includes('AMDZenSMC.kext')) {
+      for (let i = 0; i < add.count; i++) {
+        const item = add.objectAtIndex(i);
+        const bp = ustr(item.objectForKey('BundlePath'));
+        if (CONFLICTS.includes(bp) && ubool(item.objectForKey('Enabled'))) {
+          out.push('CONFLICT:' + bp);
+          if (disableConflicts) {
+            item.setObjectForKey($.NSNumber.numberWithBool(false), 'Enabled');
+            out.push('DISABLE:' + bp);
+          }
+        }
+      }
+    }
+
+    // Remove selected kexts before re-inserting in deterministic load order
+    for (let i = add.count - 1; i >= 0; i--) {
+      const bp = ustr(add.objectAtIndex(i).objectForKey('BundlePath'));
+      if (selected.includes(bp)) add.removeObjectAtIndex(i);
+    }
+
+    // Find safe insertion index right after Lilu / VirtualSMC / existing AMDZenPM
+    let insertIdx = add.count;
+    let anchor = -1;
+    for (let i = 0; i < add.count; i++) {
+      const bp = ustr(add.objectAtIndex(i).objectForKey('BundlePath'));
+      if (bp === 'Lilu.kext' || bp === 'VirtualSMC.kext' || bp === 'AMDZenPM.kext') {
+        anchor = i;
+      }
+    }
+    if (anchor >= 0) insertIdx = anchor + 1;
+
+    const order = ['AMDZenPM.kext', 'AMDZenSMC.kext', 'AMDZenHV.kext'];
+    const ordered = order.filter(k => selected.includes(k)).concat(selected.filter(k => !order.includes(k)));
+
+    for (const bp of ordered) {
+      const m = META[bp] || { exe: 'Contents/MacOS/' + bp.replace(/\.kext$/, ''), comment: bp, minK: '20.0.0' };
+      const old = existing[bp];
+      const comment = (old && ustr(old.objectForKey('Comment'))) ? ustr(old.objectForKey('Comment')) : m.comment;
+      const entry = makeEntry(bp, m.exe, comment, m.minK);
+      add.insertObjectAtIndex(entry, insertIdx);
+      insertIdx++;
+      out.push((old ? 'UPDATE:' : 'ADD:') + bp);
+    }
+
+    // Check obsolete -amdzenhvprobe boot-arg (no boot-arg is needed for AMDZenHV!)
+    const nv = pl.objectForKey('NVRAM');
+    const guid = '7C436110-AB2A-4BBB-A880-FE41995C9F82';
+    if (nv && !nv.isNil()) {
+      const nvAdd = nv.objectForKey('Add');
+      if (nvAdd && !nvAdd.isNil()) {
+        const apple = nvAdd.objectForKey(guid);
+        if (apple && !apple.isNil()) {
+          const ba = ustr(apple.objectForKey('boot-args'));
+          const tokens = ba.split(/\s+/).filter(Boolean);
+          if (tokens.includes('-amdzenhvprobe')) {
+            out.push('LEGACY_PROBE_ARG');
+            if (cleanProbe) {
+              const cleaned = tokens.filter(t => t !== '-amdzenhvprobe').join(' ');
+              apple.setObjectForKey($(cleaned), 'boot-args');
+              out.push('CLEAN_BOOTARG:-amdzenhvprobe');
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (mode === 'write' || mode === 'uninstall') {
+    const outData = $.NSPropertyListSerialization.dataWithPropertyListFormatOptionsError(pl, 100, 0, null);
+    if (!outData || outData.isNil() || !outData.writeToFileAtomically(cfgPath, true)) {
+      throw 'failed to write ' + cfgPath;
+    }
+  }
+  return out.join('\n');
+}
+JXA
 }
 
-# ---- Install / Update Flow ----
+make_backup_dir() {
+    local real_home="$HOME"
+    if [[ -n "${SUDO_USER:-}" ]]; then
+        real_home="$(eval echo "~${SUDO_USER}")"
+    fi
+    local bdir="${real_home}/Desktop/AMDZen-backup-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "${bdir}/Kexts"
+    echo "$bdir"
+}
+
+# ---- Install / Update Flow (with Plan Preview + Desktop Backup) ----
 do_install_update() {
-    fetch_release_zips || return 1
+    fetch_release_zip || return 1
 
-    # Discover .kext bundles inside the downloaded release zip
     local avail_paths=() avail_names=() avail_vers=()
     while IFS= read -r kpath; do
         [[ -z "$kpath" ]] && continue
-        local kname
-        kname="$(basename "$kpath")"
-        local kver=""
-        kver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${kpath}/Contents/Info.plist" 2>/dev/null || echo "$RELEASE_TAG")"
         avail_paths+=("$kpath")
-        avail_names+=("$kname")
-        avail_vers+=("$kver")
+        avail_names+=("$(basename "$kpath")")
+        avail_vers+=("$(bundle_version "$kpath")")
     done < <(find "$EXTRACTED_DIR" -maxdepth 3 -name '*.kext' -type d | sort)
 
     if (( ${#avail_names[@]} == 0 )); then
@@ -507,44 +591,57 @@ do_install_update() {
         return 1
     fi
 
+    select_opencore_dir || return 1
+    local cfg="${SELECTED_OC_DIR}/config.plist"
+    local kexts_dir="${SELECTED_OC_DIR}/Kexts"
+    check_opencore_vault "$cfg" || return 1
+
     # Interactive multi-select (default: all selected)
     local sel=()
     for (( idx=0; idx<${#avail_names[@]}; idx++ )); do
         sel+=(1)
     done
 
-    while true; do
-        printf '\n%sKexts available in release %s:%s\n' "$BOLD" "$RELEASE_TAG" "$RESET"
-        for (( idx=0; idx<${#avail_names[@]}; idx++ )); do
-            local mark="[ ]"
-            (( sel[idx] == 1 )) && mark="${GREEN}[x]${RESET}"
-            local kname="${avail_names[$idx]}"
-            local kver="${avail_vers[$idx]}"
-            local bid="com.dinovn.${kname%.kext}"
-            local cur
-            cur="$(loaded_kext_version "$bid")"
-            local note="new"
-            [[ -n "$cur" ]] && note="loaded: v${cur}"
-            printf '  %s%d)%s %s %-16s v%-7s (%s)\n' "$CYAN" "$((idx+1))" "$RESET" "$mark" "$kname" "$kver" "$note"
+    if (( ASSUME_YES == 0 )); then
+        while true; do
+            printf '\n%sKexts available in release %s:%s\n' "$BOLD" "$RELEASE_TAG" "$RESET"
+            for (( idx=0; idx<${#avail_names[@]}; idx++ )); do
+                local mark="[ ]"
+                (( sel[idx] == 1 )) && mark="${GREEN}[x]${RESET}"
+                local kname="${avail_names[$idx]}"
+                local kver="${avail_vers[$idx]}"
+                local efi_ver
+                efi_ver="$(bundle_version "${kexts_dir}/${kname}")"
+                local status_txt="new"
+                if [[ -n "$efi_ver" ]]; then
+                    if ver_lt "$efi_ver" "$kver"; then
+                        status_txt="EFI: v${efi_ver} -> v${kver}"
+                    else
+                        status_txt="EFI: v${efi_ver} (up to date)"
+                    fi
+                fi
+                printf '  %s%d)%s %s %-16s v%-7s (%s)\n' "$CYAN" "$((idx+1))" "$RESET" "$mark" "$kname" "$kver" "$status_txt"
+            done
+            printf '  %sToggle (1-%d), "a" all, or press Enter to preview plan:%s ' "$DIM" "${#avail_names[@]}" "$RESET"
+            local ans=""
+            prompt_read ans "" ""
+            if [[ -z "$ans" ]]; then
+                break
+            elif [[ "$ans" == "a" || "$ans" == "A" ]]; then
+                for (( idx=0; idx<${#avail_names[@]}; idx++ )); do sel[$idx]=1; done
+            elif [[ "$ans" =~ ^[0-9]+$ ]] && (( ans >= 1 && ans <= ${#avail_names[@]} )); then
+                local t=$((ans - 1))
+                sel[$t]=$(( 1 - sel[t] ))
+            fi
         done
-        printf '  %sToggle number (1-%d), "a" all, or press Enter to install selected:%s ' "$DIM" "${#avail_names[@]}" "$RESET"
-        local ans=""
-        prompt_read ans "" ""
-        if [[ -z "$ans" ]]; then
-            break
-        elif [[ "$ans" == "a" || "$ans" == "A" ]]; then
-            for (( idx=0; idx<${#avail_names[@]}; idx++ )); do sel[$idx]=1; done
-        elif [[ "$ans" =~ ^[0-9]+$ ]] && (( ans >= 1 && ans <= ${#avail_names[@]} )); then
-            local t=$((ans - 1))
-            sel[$t]=$(( 1 - sel[t] ))
-        fi
-    done
+    fi
 
-    local chosen_paths=() chosen_names=()
+    local chosen_paths=() chosen_names=() chosen_vers=()
     for (( idx=0; idx<${#avail_names[@]}; idx++ )); do
         if (( sel[idx] == 1 )); then
             chosen_paths+=("${avail_paths[$idx]}")
             chosen_names+=("${avail_names[$idx]}")
+            chosen_vers+=("${avail_vers[$idx]}")
         fi
     done
 
@@ -553,60 +650,119 @@ do_install_update() {
         return 0
     fi
 
-    select_opencore_dir || return 1
-    local kexts_dir="${SELECTED_OC_DIR}/Kexts"
-    mkdir -p "$kexts_dir"
+    write_config_jxa
+    local plan=""
+    plan="$(osascript -l JavaScript "${TMP_DIR}/oc_config.js" "$cfg" plan 0 0 "${chosen_names[@]}" 2>&1)" || {
+        err "Failed to analyze config.plist: ${plan}"
+        return 1
+    }
 
+    local has_conflict=0 has_probe=0
+    grep -q '^CONFLICT:' <<< "$plan" && has_conflict=1
+    grep -q '^LEGACY_PROBE_ARG$' <<< "$plan" && has_probe=1
+
+    # Print clear Plan preview BEFORE changing anything
+    printf '\n'
+    info "Install plan (${SELECTED_OC_DIR})"
+    for (( idx=0; idx<${#chosen_names[@]}; idx++ )); do
+        local name="${chosen_names[$idx]}"
+        local ver="${chosen_vers[$idx]}"
+        local old_ver
+        old_ver="$(bundle_version "${kexts_dir}/${name}")"
+        if [[ -z "$old_ver" ]]; then
+            ok "install ${name} v${ver}"
+        elif ver_lt "$old_ver" "$ver" || (( FORCE == 1 )); then
+            ok "update  ${name} v${old_ver} -> v${ver}"
+        else
+            ok "keep    ${name} v${old_ver} (re-sync config.plist; use --force to overwrite)"
+        fi
+    done
+    while IFS= read -r line; do
+        case "$line" in
+            ADD:*)              ok "config.plist: add ${line#ADD:} to Kernel -> Add (no boot-args required)" ;;
+            UPDATE:*)           ok "config.plist: keep/order ${line#UPDATE:} in Kernel -> Add" ;;
+            CONFLICT:*)         warn "conflicting kext enabled in config.plist: ${line#CONFLICT:}" ;;
+            LEGACY_PROBE_ARG)   warn "obsolete '-amdzenhvprobe' found in boot-args (AMDZenHV needs no boot-arg)" ;;
+            WARN:*)             warn "${line#WARN:}" ;;
+        esac
+    done <<< "$plan"
+
+    if (( DRY_RUN == 1 )); then
+        info "Dry run: nothing changed."
+        return 0
+    fi
+
+    local disable_conflicts=0 clean_probe=0
+    if (( has_conflict == 1 )); then
+        if prompt_yn "Disable conflicting legacy AMD kext(s) in config.plist?" "y"; then
+            disable_conflicts=1
+        fi
+    fi
+    if (( has_probe == 1 )); then
+        if prompt_yn "Remove obsolete '-amdzenhvprobe' from boot-args?" "y"; then
+            clean_probe=1
+        fi
+    fi
+
+    if ! prompt_yn "Apply these changes to ${SELECTED_OC_DIR}?" "y"; then
+        warn "Cancelled. Nothing changed."
+        return 0
+    fi
+
+    # Backup config.plist & replaced kexts to ~/Desktop/AMDZen-backup-<date>
+    local backup_dir=""
+    backup_dir="$(make_backup_dir)"
+    cp "$cfg" "${backup_dir}/config.plist"
+    ok "Backup saved to ${backup_dir}"
+
+    mkdir -p "$kexts_dir"
     for (( idx=0; idx<${#chosen_names[@]}; idx++ )); do
         local src="${chosen_paths[$idx]}"
         local name="${chosen_names[$idx]}"
+        local ver="${chosen_vers[$idx]}"
         local dst="${kexts_dir}/${name}"
-        info "Installing ${name} -> ${dst}"
-        rm -rf "$dst"
-        cp -R "$src" "$dst"
-        ok "Copied ${name}"
+        local old_ver
+        old_ver="$(bundle_version "$dst")"
+        if [[ -z "$old_ver" ]] || ver_lt "$old_ver" "$ver" || (( FORCE == 1 )); then
+            if [[ -d "$dst" ]]; then
+                mv "$dst" "${backup_dir}/Kexts/${name}"
+            fi
+            cp -R "$src" "$dst"
+            ok "Installed ${name} v${ver}"
+        fi
     done
 
-    local py_out=""
-    py_out="$(update_opencore_plist install "$SELECTED_OC_DIR" "${chosen_names[@]}")" || return 1
-    ok "Updated ${SELECTED_OC_DIR}/config.plist (no boot-args required; -amdzenhvoff optional kill-switch)"
-
-    if grep -q '^CONFLICT:' <<< "$py_out"; then
-        local c_list
-        c_list="$(grep '^CONFLICT:' <<< "$py_out" | cut -d: -f2 | tr '\n' ' ')"
-        warn "Conflicting kext(s) enabled in config.plist: ${c_list}"
-        if prompt_yn "Disable conflicting kext(s) automatically?" "y"; then
-            disable_conflicting_kexts "${SELECTED_OC_DIR}/config.plist"
-        fi
+    local write_out=""
+    if ! write_out="$(osascript -l JavaScript "${TMP_DIR}/oc_config.js" "$cfg" write "$disable_conflicts" "$clean_probe" "${chosen_names[@]}" 2>&1)"; then
+        cp "${backup_dir}/config.plist" "$cfg"
+        err "config.plist update failed (restored from backup): ${write_out}"
+        return 1
     fi
-
-    if grep -q '^LEGACY_PROBE_ARG$' <<< "$py_out"; then
-        warn "Found obsolete '-amdzenhvprobe' in boot-args (AMDZenHV no longer needs a probe boot flag)."
-        if prompt_yn "Remove '-amdzenhvprobe' from boot-args?" "y"; then
-            remove_legacy_probe_bootarg "${SELECTED_OC_DIR}/config.plist"
-        fi
+    if ! plutil -lint "$cfg" >/dev/null 2>&1; then
+        cp "${backup_dir}/config.plist" "$cfg"
+        err "config.plist failed validation after edit (restored from backup)."
+        return 1
     fi
+    ok "Updated ${cfg}"
 
-    printf '\n%s%sInstall/Update complete! Reboot macOS to load the updated kext(s).%s\n' "$BOLD" "$GREEN" "$RESET"
+    printf '\n%s%sDone! Reboot macOS to load the updated kext(s).%s\n' "$BOLD" "$GREEN" "$RESET"
+    printf '  After reboot: %ssysctl kern.hv_support kern.amdzenhv kern.amdzen.governor%s\n' "$DIM" "$RESET"
 }
 
 # ---- Uninstall Flow ----
 do_uninstall() {
     select_opencore_dir || return 1
+    local cfg="${SELECTED_OC_DIR}/config.plist"
     local kexts_dir="${SELECTED_OC_DIR}/Kexts"
+    check_opencore_vault "$cfg" || return 1
+
     local installed=()
     for k in AMDZenPM.kext AMDZenSMC.kext AMDZenHV.kext; do
-        if [[ -d "${kexts_dir}/${k}" ]]; then
-            installed+=("$k")
-        fi
+        [[ -d "${kexts_dir}/${k}" ]] && installed+=("$k")
     done
 
     if (( ${#installed[@]} == 0 )); then
-        warn "No AMDZen*.kext bundles found in ${kexts_dir}"
-        if prompt_yn "Still clean any stale AMDZen* entries from config.plist?" "n"; then
-            update_opencore_plist uninstall "$SELECTED_OC_DIR" AMDZenPM.kext AMDZenSMC.kext AMDZenHV.kext
-            ok "Cleaned config.plist"
-        fi
+        warn "No AMDZen*.kext bundles found in ${kexts_dir}."
         return 0
     fi
 
@@ -614,7 +770,7 @@ do_uninstall() {
     local idx=0
     for k in "${installed[@]}"; do
         idx=$((idx + 1))
-        printf '  %s%d)%s %s\n' "$CYAN" "$idx" "$RESET" "$k"
+        printf '  %s%d)%s %s (v%s)\n' "$CYAN" "$idx" "$RESET" "$k" "$(bundle_version "${kexts_dir}/${k}")"
     done
     printf '  %sa)%s Remove ALL of the above\n' "$CYAN" "$RESET"
 
@@ -632,12 +788,34 @@ do_uninstall() {
         return 1
     fi
 
+    if (( DRY_RUN == 1 )); then
+        info "Dry run: would remove ${to_remove[*]} from ${SELECTED_OC_DIR}."
+        return 0
+    fi
+
+    if ! prompt_yn "Remove ${to_remove[*]} from ${SELECTED_OC_DIR}?" "n"; then
+        warn "Cancelled."
+        return 0
+    fi
+
+    local backup_dir=""
+    backup_dir="$(make_backup_dir)"
+    cp "$cfg" "${backup_dir}/config.plist"
+    ok "Backup saved to ${backup_dir}"
+
     for k in "${to_remove[@]}"; do
-        rm -rf "${kexts_dir}/${k}"
-        ok "Removed ${kexts_dir}/${k}"
+        mv "${kexts_dir}/${k}" "${backup_dir}/Kexts/${k}"
+        ok "Removed ${k} (moved to backup)"
     done
-    update_opencore_plist uninstall "$SELECTED_OC_DIR" "${to_remove[@]}"
-    ok "Uninstall complete! Reboot macOS to finish."
+
+    write_config_jxa
+    osascript -l JavaScript "${TMP_DIR}/oc_config.js" "$cfg" uninstall 0 0 "${to_remove[@]}" >/dev/null
+    if ! plutil -lint "$cfg" >/dev/null 2>&1; then
+        cp "${backup_dir}/config.plist" "$cfg"
+        err "config.plist invalid after uninstall (restored from backup)."
+        return 1
+    fi
+    ok "Updated ${cfg}. Reboot macOS to finish."
 }
 
 # ---- CLI Arg Parsing ----
@@ -651,7 +829,11 @@ Usage:
 
 Options:
   --version <tag>   Fetch a specific GitHub Release tag (default: latest)
-  --oc-dir <path>   Target OpenCore directory (e.g. /Volumes/EFI/EFI/OC)
+  --efi <dir>       EFI root directory containing EFI/OC (e.g. /Volumes/EFI)
+  --oc-dir <path>   OpenCore directory directly (e.g. /Volumes/EFI/EFI/OC)
+  --dry-run         Show what would change without modifying EFI or config.plist
+  --force           Reinstall even if EFI already has the same version
+  --yes, -y         Apply changes without asking for confirmation
   --status          Show live AMDZenPM / AMDZenSMC / AMDZenHV status
   -h, --help        Show this help message
 EOF
@@ -659,11 +841,15 @@ EOF
 
 while (( $# > 0 )); do
     case "$1" in
-        --version) REQUESTED_VERSION="${2:-}"; shift 2 ;;
-        --oc-dir)  PRESET_OC_DIR="${2:-}"; shift 2 ;;
-        --status)  ACTION="status"; shift ;;
-        -h|--help) usage; exit 0 ;;
-        *)         err "Unknown option: $1"; usage; exit 1 ;;
+        --version)  REQUESTED_VERSION="${2:?}"; shift 2 ;;
+        --efi)      PRESET_OC_DIR="${2:?}/EFI/OC"; shift 2 ;;
+        --oc-dir)   PRESET_OC_DIR="${2:?}"; shift 2 ;;
+        --dry-run)  DRY_RUN=1; shift ;;
+        --force)    FORCE=1; shift ;;
+        --yes|-y)   ASSUME_YES=1; shift ;;
+        --status)   ACTION="status"; shift ;;
+        -h|--help)  usage; exit 0 ;;
+        *)          err "Unknown option: $1"; usage; exit 1 ;;
     esac
 done
 
