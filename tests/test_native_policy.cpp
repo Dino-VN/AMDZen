@@ -362,6 +362,104 @@ static void busy_driven_epp_and_fleeting_rt() {
     r = decide(heavyBg, false, false, sys, c, t);
     EQ(r.epp, 192u); legal(r, c);
 }
+static void busy_scaled_max_perf_tiers_and_optouts() {
+    const auto c = standardCaps(); auto t = defaultTunables(); auto sys = unknownSystem();
+    // Disabled by default (cppc-msr path): idle busyness does not lower maxPerf.
+    CpuSnapshot idle = sample(kUrgencyNormal);
+    idle.busyPermille = 20; idle.busyObserved = true;
+    EQ(decide(idle, false, false, sys, c, t).maxPerf, c.highest);
+
+    t.scaleMaxPerfWithBusy = true;
+    // Unobserved busyness fails open to highest.
+    EQ(decide(sample(kUrgencyNormal), false, false, sys, c, t).maxPerf, c.highest);
+    // Explicit baseEpp == 0 opts out of idle maxPerf capping.
+    t.baseEpp = 0;
+    EQ(decide(idle, false, false, sys, c, t).maxPerf, c.highest);
+    t.baseEpp = 128;
+
+    // Normal foreground tiers: <150 -> lowestNonlinear, 150..399 -> nominal, >=400 -> highest.
+    idle.busyPermille = 149;
+    auto r = decide(idle, false, false, sys, c, t);
+    EQ(r.maxPerf, c.lowestNonlinear); EQ(r.minPerf, c.lowest); legal(r, c);
+
+    CpuSnapshot mid = idle; mid.busyPermille = 150;
+    r = decide(mid, false, false, sys, c, t);
+    EQ(r.maxPerf, c.nominal); legal(r, c);
+    mid.busyPermille = 399;
+    EQ(decide(mid, false, false, sys, c, t).maxPerf, c.nominal);
+
+    CpuSnapshot hi = idle; hi.busyPermille = 400;
+    EQ(decide(hi, false, false, sys, c, t).maxPerf, c.highest);
+    hi.busyPermille = 500;
+    r = decide(hi, false, false, sys, c, t);
+    EQ(r.maxPerf, c.highest); EQ(r.minPerf, c.nominal); EQ(r.epp, 0u); legal(r, c);
+
+    // Fleeting RT (<10%) stays at lowestNonlinear; real RT (>=10%) unlocks full boost.
+    CpuSnapshot rt = sample(kUrgencyRealtime); rt.busyObserved = true; rt.busyPermille = 50;
+    r = decide(rt, false, false, sys, c, t);
+    EQ(r.maxPerf, c.lowestNonlinear); EQ(r.epp, 32u); legal(r, c);
+    rt.busyPermille = 100;
+    EQ(decide(rt, false, false, sys, c, t).maxPerf, c.highest);
+
+    // Pure background never unlocks boost above nominal.
+    CpuSnapshot bg = sample(kUrgencyBackground); bg.busyObserved = true; bg.busyPermille = 200;
+    EQ(decide(bg, false, false, sys, c, t).maxPerf, c.lowestNonlinear);
+    bg.busyPermille = 600;
+    EQ(decide(bg, false, false, sys, c, t).maxPerf, c.nominal);
+
+    // Thermal/LPM safety ceilings always clamp busy-scaled demand.
+    sys.thermal = kThermalEmergency;
+    EQ(decide(hi, false, false, sys, c, t).maxPerf, c.lowestNonlinear);
+    sys.thermal = kThermalNominal; sys.lowPowerMode = kOn;
+    EQ(decide(hi, false, false, sys, c, t).maxPerf, c.nominal);
+}
+static void busy_scaled_smt_ewma_and_asymmetric_relax() {
+    Fixture f(2);
+    f.tun.scaleMaxPerfWithBusy = true;
+    f.tun.relaxHoldMs = 200;
+    // Both siblings idle at 2%: first tick applies lowestNonlinear immediately.
+    f.cpus[0].busyObserved = f.cpus[1].busyObserved = true;
+    f.cpus[0].busyPermille = f.cpus[1].busyPermille = 20;
+    f.run(0);
+    EQ(f.out.changedCount, 2u);
+    EQ(f.out.requests[0].maxPerf, 60u);
+    EQ(f.out.requests[1].maxPerf, 60u);
+
+    // Single 50% micro-burst on CPU 0 while CPU 1 stays idle: EWMA = (20+500)/2 = 260 -> nominal,
+    // ramps UP immediately (bypasses 200 ms relaxHoldMs) without slamming minPerf=nominal/epp=0!
+    f.cpus[0].busyPermille = 500;
+    f.run(50);
+    EQ(f.out.changedCount, 2u);
+    EQ(f.out.requests[0].maxPerf, 150u);
+    EQ(f.out.requests[0].epp, 128u);
+    EQ(f.out.requests[0].minPerf, 20u);
+
+    // Sustained 100% load on CPU 0 while SMT sibling CPU 1 is 0% idle:
+    // EWMA = (260+1000)/2 = 630 -> full boost immediately; idle sibling NEVER throttles CPU 0!
+    f.cpus[0].busyPermille = 1000; f.cpus[1].busyPermille = 0;
+    f.run(100);
+    EQ(f.out.changedCount, 2u);
+    EQ(f.out.requests[0].maxPerf, 200u);
+    EQ(f.out.requests[0].minPerf, 150u);
+    EQ(f.out.requests[0].epp, 0u);
+    CHECK(zencppc::sameRequest(f.out.requests[0], f.out.requests[1]));
+
+    // Workload ends: EWMA decays 630 -> 315 -> 157 -> 78 (<150), and step-down waits relaxHoldMs!
+    f.cpus[0].busyPermille = 0;
+    f.run(150); // EWMA 315 -> wants nominal (150), relaxation timer starts at 150
+    EQ(f.out.changedCount, 0u); EQ(f.out.requests[0].maxPerf, 200u);
+    f.run(200); // EWMA 157 -> still wants nominal (150), elapsed 50 < 200
+    EQ(f.out.changedCount, 0u);
+    f.run(250); // EWMA 78 -> now wants lowestNonlinear (60), pending resets to 250
+    EQ(f.out.changedCount, 0u);
+    f.run(400); // elapsed 150 < 200
+    EQ(f.out.changedCount, 0u); EQ(f.out.requests[0].maxPerf, 200u);
+    f.run(450); // elapsed 200 >= 200 -> drops cleanly to lowestNonlinear (60)
+    EQ(f.out.changedCount, 2u);
+    EQ(f.out.requests[0].maxPerf, 60u);
+    EQ(f.out.requests[0].minPerf, 20u);
+    EQ(f.out.requests[0].epp, 128u);
+}
 static void safety_caps_bypass_relax_hold() {
     Fixture f; f.cpus[0] = f.cpus[1] = sample(kUrgencyRealtime); f.run(0);
     f.system.thermal = kThermalEmergency; f.run(1); EQ(f.out.changedCount,0u);
@@ -443,9 +541,13 @@ static void randomized_request_invariants() {
         const zencppc::Caps c {hi,nom,nl,lo,0,0};
         Tunables t = defaultTunables(); t.baseEpp=next(); t.realtimeEpp=next(); t.backgroundEpp=next();
         t.lowPowerEpp=next(); t.batteryEpp=next(); t.realtimeMinPct=next();
+        t.scaleMaxPerfWithBusy = (next() % 2) != 0;
         SystemSignals sys {static_cast<KnownBool>(next()%3),static_cast<ThermalLevel>(next()%6),
             static_cast<PowerSource>(next()%3),kPowerUnobserved,255};
-        const auto r = decide(sample(static_cast<Urgency>(next()%5)), next()%2, next()%2, sys,c,t);
+        CpuSnapshot snap = sample(static_cast<Urgency>(next()%5));
+        snap.busyObserved = (next() % 2) != 0;
+        snap.busyPermille = static_cast<uint16_t>(next() % 1001);
+        const auto r = decide(snap, next()%2, next()%2, sys,c,t);
         legal(r,c);
         if (sys.lowPowerMode==kOn) CHECK(r.maxPerf<=c.nominal);
     }
@@ -570,6 +672,8 @@ int main() {
         TEST(realtime_burst_hold_and_relaxation), TEST(rt_between_ticks_and_wrap),
         TEST(foreground_bursts_prevent_background_only), TEST(pending_hysteresis_restarts_on_flap),
         TEST(busy_driven_epp_and_fleeting_rt),
+        TEST(busy_scaled_max_perf_tiers_and_optouts),
+        TEST(busy_scaled_smt_ewma_and_asymmetric_relax),
         TEST(tdie_thermal_hysteresis_and_signal_resolution),
         TEST(cpu_profile_detection_and_tunables),
         TEST(safety_caps_bypass_relax_hold), TEST(capability_change_respects_bounds),

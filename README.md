@@ -18,6 +18,20 @@ Each function is modelled on a Linux driver:
 
 Register details and Linux sources are in `docs/research/`.
 
+## Quick Install / Update (Interactive CLI)
+
+Install, update, or uninstall prebuilt `AMDZenPM.kext`, `AMDZenSMC.kext`, and `AMDZenHV.kext` directly from GitHub Releases into your OpenCore EFI (with automatic `config.plist` backup/update and optional Android Emulator MoltenVK GPU fix):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Dino-VN/AMDZen/main/install.sh | bash
+```
+
+Optional non-interactive flags:
+- `--version v0.0.3` — fetch a specific GitHub Release tag
+- `--oc-dir /Volumes/EFI/EFI/OC` — target a specific OpenCore directory
+- `--status` — print live loaded kexts, `kern.hv_support`, and emulator GPU status
+- `--emu-gpu-on` / `--emu-gpu-off` — toggle the per-emulator MoltenVK hardware GPU fix (bypasses Android Emulator's x86_64 macOS SwiftShader lock without touching global environment variables)
+
 ## Build
 
 ```sh
@@ -175,3 +189,15 @@ If CC6 works, `cores_power_mw` in mode 3 should be well below the HLT value, and
 - **PCC hardware validation:** booted and verified on a Ryzen 7 5700X (macOS 26 / Darwin 25.6.0) with live ACPI PCC discovery, autonomous CPPC/EPP policy, and preferred-core selection. Sleep/wake and native thermal/LPM transitions remain to be verified across additional Zen hardware. See `docs/research/native-policy.md` for signal limits and [native-integration-fixes.md](docs/research/native-integration-fixes.md) for offline integration notes.
 - **`zenctl` command-line tool**
 - **SVI3 telemetry (Zen4/Zen5):** no public description exists.
+
+## AMD-V (SVM) Hypervisor (`AMDZenHV.kext`)
+
+`AMDZenHV.kext` provides system-wide macOS `Hypervisor.framework` support on AMD Zen CPUs (Android Studio / QEMU HVF, UTM, etc.) by attaching a native AMD-V (SVM) + 4-level Nested Page Tables (NPT) + Intel VMX/VMCS ↔ AMD SVM/VMCB translation backend directly to XNU's `hv_task_trap` / `hv_thread_trap` / `hv_callbacks` interface and publishing `kern.hv_support=1`. Verified booting Android 17 QPR2 (`Pixel 10 Pro`, 16KB page size, Play Store) on macOS 26.7.3 (Ryzen 7 5700X). Full macOS 26.7.3 ABI disassembly and architecture notes are in [docs/research/amd-svm-hv.md](docs/research/amd-svm-hv.md).
+
+- **Build & verify:** `make` builds `build/AMDZenHV.kext` (ad-hoc signed), `make test` runs host unit tests (`test_npt`, `test_svm_vmcs` under ASan/UBSan), and `make check` runs `tools/linkcheck.sh` against the installed macOS KernelCollections (zero external kext dependencies).
+- **Installing (OpenCore):**
+  1. Enable **SVM Mode** in BIOS.
+  2. Run the interactive installer (`curl -fsSL https://raw.githubusercontent.com/Dino-VN/AMDZen/main/install.sh | bash`), or manually copy `build/AMDZenHV.kext` to `EFI/OC/Kexts` and add it to `Kernel → Add` (`MinKernel` 20.0.0; does not require Lilu or any boot-args).
+  3. Reboot and verify `sysctl kern.hv_support kern.amdzenhv` reports `kern.hv_support: 1` and `kern.amdzenhv.status: active`.
+  4. **Emergency kill-switch (optional):** add `-amdzenhvoff` to `boot-args` to disable loading completely.
+- **Android Emulator GPU acceleration on x86_64 macOS:** Android Emulator 37.x forces CPU SwiftShader software rendering on Intel/x86_64 macOS even when a Metal GPU is present. Use option **3** in `install.sh` (or `--emu-gpu-on`) to enable MoltenVK hardware rendering scoped strictly to the emulator binary and its ICD JSONs (reversible via `--emu-gpu-off`).

@@ -223,6 +223,27 @@ static void fixedGovernorsAndMsrNative(){
     msr.lpmMode=0;msr.acPowerMode=1;
     REQUIRE(!msr.nativeLegacyPowerSave());
 }
+static void pccIdleMaxPerfScaling(){
+    hw.boostDisabled[0]=hw.boostDisabled[1]=false;
+    hw.idleActive=true;
+    for(unsigned c=0;c<2;++c)hw.idleSnap[c]={1000,1,1000,true};
+    Service s;s.boot();
+    REQUIRE(s.nativeDiag.requests[0].maxPerf==150);
+    // Prime idle baseline (tick 1) then feed 2% busy window (98% idle) over 2 ticks (>=200 ms relax).
+    for(unsigned c=0;c<2;++c)s.native->signals.cpus[c]={zennative::kUrgencyNormal,0,0,true,0,false};
+    s.tick(); // primes idle baseline -> still 150
+    for(unsigned c=0;c<2;++c)hw.idleSnap[c]={10800,2,11000,true}; // 200 busy / 10000 = 20 permille
+    s.tick(); // pending lowestNonlinear (82) starts
+    for(unsigned c=0;c<2;++c)hw.idleSnap[c]={20600,3,21000,true}; // still 20 permille, +300 ms >= 200 ms relax
+    s.tick();
+    REQUIRE(s.nativeDiag.requests[0].maxPerf==82 && s.nativeDiag.requests[1].maxPerf==82);
+    // Heavy burst on CPU 0 (100% busy) while CPU 1 stays 0% busy -> immediate boost unlock to 150!
+    hw.idleSnap[0]={20600,3,31000,true}; // 100% busy on CPU 0
+    hw.idleSnap[1]={30600,4,31000,true}; // 0% busy on CPU 1
+    s.tick();
+    REQUIRE(s.nativeDiag.requests[0].maxPerf==150 && s.nativeDiag.requests[1].maxPerf==150);
+    REQUIRE(s.nativeDiag.requests[0].epp==0 && s.nativeDiag.requests[0].minPerf==136);
+}
 int main(){
     const struct {const char *name;void(*run)();} tests[]={
         {"replacement service retains quarantine",replacement},{"registry survives simulated module reload",persistentReload},
@@ -244,7 +265,8 @@ int main(){
         {"registry latch failure blocks enable",registryFailure},{"pure admission / domain / prerequisite rules",pureRules},
         {"enable timeout never falls back",enableTimeout},{"enable preflight intent stays quarantined",enablePreflightFailure},
         {"preferred cores, LPM override and adaptive idle interval",lpmAndAdaptiveInterval},
-        {"fixed governors, Tdie thermal immunity and cppc-msr native step",fixedGovernorsAndMsrNative}
+        {"fixed governors, Tdie thermal immunity and cppc-msr native step",fixedGovernorsAndMsrNative},
+        {"cppc-pcc idle maxPerf scaling and immediate boost unlock",pccIdleMaxPerfScaling}
     };
     for(const auto &t:tests){rebootFixture();t.run();++cases;printf("PASS %s\n",t.name);}
     printf("Native integration: %u tests, %u checks, 0 failures (ASan/UBSan)\n",cases,unsigned(integrationChecks)+assertions);

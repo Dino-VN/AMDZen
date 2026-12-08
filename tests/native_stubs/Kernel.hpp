@@ -77,9 +77,10 @@ struct Gate {
 };
 struct ReviewHardware {
     uint32_t count=2, legacyWrites=0, prepared=0, p0Writes=0, prefCoreCalls=0;
-    bool prerequisitesOk=true, discoverOk=true, alias=true;
+    bool prerequisitesOk=true, discoverOk=true, alias=true, idleActive=false;
     bool enabled[64]{}, autonomy[64]{}, boostDisabled[64]{};
     uint64_t pstate[64]{};
+    zen::IdleSnapshot idleSnap[64]{};
     ReviewHardware() {for(unsigned c=0;c<64;++c){boostDisabled[c]=true;pstate[c]=2;}}
 };
 inline ReviewHardware hw;
@@ -117,8 +118,8 @@ inline uint64_t encodeCppcReq(uint64_t prev,uint32_t maxP,uint32_t minP,uint32_t
 }
 namespace idle {
 inline bool nativeSignalsActive(){return true;}
-inline bool active(){return false;}
-inline void snapshot(IdleSnapshot *,uint32_t){}
+inline bool active(){return hw.idleActive;}
+inline void snapshot(IdleSnapshot *out,uint32_t n){for(uint32_t i=0;i<n && i<64;++i)out[i]=hw.idleSnap[i];}
 inline void setPreferredCores(const uint16_t *,const uint16_t *,const uint16_t *,uint32_t,uint32_t){++hw.prefCoreCalls;}
 }
 }

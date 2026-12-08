@@ -158,6 +158,13 @@ struct AMDZenPM::NativeRuntime {
             static_cast<zennative::CpuProfile>(profile));
         t.baseEpp = baseEpp;
         if (!balanced) {
+            // Vermeer/Zen3 shared-memory PCC firmware ignores EPP in autonomous mode
+            // (boosting to maxPerf even at EPP=255) while strictly obeying maxPerf.
+            // Scale maxPerf with idle-derived busyness and use a 200 ms relax hold so
+            // idle/light cores drop to lowestNonlinear without PCC chatter, while
+            // active cores unlock nominal/boost immediately on demand.
+            t.scaleMaxPerfWithBusy = true;
+            if (t.relaxHoldMs < 200) t.relaxHoldMs = 200;
             zennative::snapshotSignals(signals, nowMs, topology.cpuCount);
             if (zen::idle::active()) {
                 zen::idle::snapshot(idleCur, topology.cpuCount);

@@ -52,6 +52,9 @@ struct Tunables {
     uint32_t busyBoostThreshold;     // permille (default 450) for automatic EPP/min boost on foreground load
     uint32_t busyBoostEpp;           // default 0 (bounded by baseEpp; realtimeEpp on battery)
     uint32_t rtFloorBusyThreshold;   // permille (default 250) required before RT pins minPerf when busyObserved
+    uint32_t idleMaxBusyThreshold;   // permille (default 150) below which busy-scaled maxPerf caps at lowestNonlinear
+    uint32_t boostMaxBusyThreshold;  // permille (default 400) at/above which busy-scaled maxPerf unlocks highest
+    bool     scaleMaxPerfWithBusy;   // true on cppc-pcc (Vermeer SMU ignores EPP; obeys maxPerf)
 };
 Tunables defaultTunables();
 CpuProfile detectCpuProfile(uint32_t family, uint32_t model, const char *brand, uint32_t physicalCores);
@@ -78,11 +81,13 @@ struct Topology {
 struct CpuHistory {
     uint32_t rtEvents, foregroundEvents;
     uint64_t lastRtMs, lastForegroundMs;
-    bool seen, hasRt, hasForeground;
+    uint16_t busyEwma;
+    bool seen, hasRt, hasForeground, hasBusy;
 };
 struct DomainHistory {
     zencppc::Request request, pending;
     uint64_t pendingSinceMs;
+    uint32_t safetyMax;
     bool valid, pendingValid;
 };
 struct PolicyState {

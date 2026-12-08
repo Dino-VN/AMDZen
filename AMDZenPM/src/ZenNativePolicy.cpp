@@ -10,9 +10,13 @@ bool held(bool present, uint64_t since, uint64_t now, uint32_t ms) {
     return present && now >= since && now - since < ms;
 }
 void mark(uint64_t *mask, uint32_t cpu) { mask[cpu / 64] |= 1ull << (cpu % 64); }
-bool urgentChange(const zencppc::Request &old, const zencppc::Request &next) {
-    // Demand increases and safety caps do not wait for the relaxation hold.
-    return next.minPerf > old.minPerf || next.epp < old.epp || next.maxPerf < old.maxPerf;
+bool urgentChange(const zencppc::Request &old, const zencppc::Request &next,
+                  uint32_t oldSafetyMax, uint32_t nextSafetyMax) {
+    // Safety cap tightenings and demand increases do not wait for the relaxation hold.
+    // Loosening a safety ceiling still obeys relaxHoldMs unless minPerf/epp became stricter.
+    const bool safetyTightened = nextSafetyMax < oldSafetyMax;
+    const bool demandMaxUp = next.maxPerf > old.maxPerf && nextSafetyMax <= oldSafetyMax;
+    return safetyTightened || demandMaxUp || next.minPerf > old.minPerf || next.epp < old.epp;
 }
 void observe(CpuHistory &h, const CpuSnapshot &s, uint64_t now) {
     if (!s.observed) { h = {}; return; }
@@ -25,11 +29,49 @@ void observe(CpuHistory &h, const CpuSnapshot &s, uint64_t now) {
         s.urgency == kUrgencyNormal || s.urgency == kUrgencyLowPriority || s.urgency == kUrgencyUnknown) {
         h.lastForegroundMs = now; h.hasForeground = true;
     }
+    if (s.busyObserved) {
+        const uint16_t raw = s.busyPermille > 1000 ? 1000u : s.busyPermille;
+        h.busyEwma = h.hasBusy ? static_cast<uint16_t>((uint32_t(h.busyEwma) + raw) / 2u) : raw;
+        h.hasBusy = true;
+    } else {
+        h.busyEwma = 0;
+        h.hasBusy = false;
+    }
     h.rtEvents = s.rtEvents; h.foregroundEvents = s.foregroundEvents; h.seen = true;
+}
+uint32_t safetyMaxPerf(const SystemSignals &sys, const zencppc::Caps &c) {
+    uint32_t maxP = c.highest;
+    if (sys.lowPowerMode == kOn) maxP = minU(maxP, c.nominal);
+    uint32_t spanPct = 100;
+    switch (sys.thermal) {
+        case kThermalModerate: spanPct = 75; break;
+        case kThermalHeavy: spanPct = 50; break;
+        case kThermalCritical: spanPct = 25; break;
+        case kThermalEmergency: spanPct = 0; break;
+        default: break;
+    }
+    const uint32_t thermalMax = c.lowestNonlinear + static_cast<uint32_t>(
+        static_cast<uint64_t>(c.highest - c.lowestNonlinear) * spanPct / 100);
+    return clampU(minU(maxP, thermalMax), c.lowest, c.highest);
+}
+uint32_t demandMaxPerf(const CpuSnapshot &cpu, bool isRt, bool isBg,
+                       const zencppc::Caps &c, const Tunables &t) {
+    // Only cap maxPerf when enabled (e.g. cppc-pcc where Vermeer SMU ignores EPP),
+    // idle-derived busy accounting is live, and the user did not force baseEpp=0.
+    if (!t.scaleMaxPerfWithBusy || !cpu.busyObserved || epp(t.baseEpp) == 0)
+        return c.highest;
+    const uint32_t busy = cpu.busyPermille;
+    if (isRt) return busy >= 100 ? c.highest : c.lowestNonlinear;
+    if (isBg) return busy >= 300 ? c.nominal : c.lowestNonlinear;
+    if (busy < t.idleMaxBusyThreshold) return c.lowestNonlinear;
+    if (busy < t.boostMaxBusyThreshold) return c.nominal;
+    return c.highest;
 }
 } // namespace
 
-Tunables defaultTunables() { return {128, 32, 192, 224, 160, 80, 100, 100, 100, 50, 450, 0, 250}; }
+Tunables defaultTunables() {
+    return {128, 32, 192, 224, 160, 80, 100, 100, 100, 50, 450, 0, 250, 150, 400, false};
+}
 
 namespace {
 inline bool hasSub(const char *s, const char *sub) {
@@ -117,6 +159,8 @@ Tunables tunablesForProfile(CpuProfile profile) {
             t.busyBoostThreshold = 500;
             t.busyBoostEpp = 16;
             t.rtFloorBusyThreshold = 300;
+            t.idleMaxBusyThreshold = 200;
+            t.boostMaxBusyThreshold = 450;
             break;
         case kProfileMobilePerf:
             t.baseEpp = 112;
@@ -128,6 +172,8 @@ Tunables tunablesForProfile(CpuProfile profile) {
             t.busyBoostThreshold = 450;
             t.busyBoostEpp = 0;
             t.rtFloorBusyThreshold = 250;
+            t.idleMaxBusyThreshold = 150;
+            t.boostMaxBusyThreshold = 400;
             break;
         case kProfileWorkstation:
             t.baseEpp = 112;
@@ -139,6 +185,8 @@ Tunables tunablesForProfile(CpuProfile profile) {
             t.busyBoostThreshold = 500;
             t.busyBoostEpp = 0;
             t.rtFloorBusyThreshold = 250;
+            t.idleMaxBusyThreshold = 150;
+            t.boostMaxBusyThreshold = 450;
             break;
         case kProfileDesktop:
         case kProfileAuto:
@@ -288,19 +336,10 @@ zencppc::Request decide(const CpuSnapshot &cpu, bool recentRT, bool recentForegr
     }
     if (sys.lowPowerMode == kOn) {
         r.epp = maxU(r.epp, epp(t.lowPowerEpp));
-        r.maxPerf = minU(r.maxPerf, c.nominal);
     }
-    uint32_t spanPct = 100;
-    switch (sys.thermal) {
-        case kThermalModerate: spanPct = 75; break;
-        case kThermalHeavy: spanPct = 50; break;
-        case kThermalCritical: spanPct = 25; break;
-        case kThermalEmergency: spanPct = 0; break;
-        default: break;
-    }
-    const uint32_t thermalMax = c.lowestNonlinear + static_cast<uint32_t>(
-        static_cast<uint64_t>(c.highest - c.lowestNonlinear) * spanPct / 100);
-    r.maxPerf = clampU(minU(r.maxPerf, thermalMax), c.lowest, c.highest);
+    const uint32_t demandMax = maxU(demandMaxPerf(cpu, isRt, isBg, c, t), r.minPerf);
+    const uint32_t safeMax = safetyMaxPerf(sys, c);
+    r.maxPerf = clampU(minU(demandMax, safeMax), c.lowest, c.highest);
     r.minPerf = clampU(r.minPerf, c.lowest, r.maxPerf);
     return r;
 }
@@ -346,21 +385,30 @@ bool tick(PolicyState &state, const Topology &top, const CpuSnapshot *cpus,
         if (!validCaps(caps[a]) || (b != kMaxCpus && !validCaps(caps[b]))) { h = {}; continue; }
         uint32_t lo = caps[a].lowest, hi = caps[a].highest;
         const CpuHistory &ah = state.cpu[a];
-        zencppc::Request next = decide(cpus[a], held(ah.hasRt, ah.lastRtMs, now, tun.rtHoldMs),
+        CpuSnapshot sa = cpus[a];
+        if (ah.hasBusy) sa.busyPermille = ah.busyEwma;
+        uint32_t domainSafety = safetyMaxPerf(sys, caps[a]);
+        zencppc::Request next = decide(sa, held(ah.hasRt, ah.lastRtMs, now, tun.rtHoldMs),
             held(ah.hasForeground, ah.lastForegroundMs, now, tun.foregroundHoldMs), sys, caps[a], tun);
+        uint32_t domainDemandMax = next.maxPerf;
         if (b != kMaxCpus) {
             const CpuHistory &bh = state.cpu[b];
-            const zencppc::Request br = decide(cpus[b], held(bh.hasRt, bh.lastRtMs, now, tun.rtHoldMs),
+            CpuSnapshot sb = cpus[b];
+            if (bh.hasBusy) sb.busyPermille = bh.busyEwma;
+            const zencppc::Request br = decide(sb, held(bh.hasRt, bh.lastRtMs, now, tun.rtHoldMs),
                 held(bh.hasForeground, bh.lastForegroundMs, now, tun.foregroundHoldMs), sys, caps[b], tun);
             lo = maxU(lo, caps[b].lowest); hi = minU(hi, caps[b].highest);
+            domainSafety = minU(domainSafety, safetyMaxPerf(sys, caps[b]));
             next.minPerf = maxU(next.minPerf, br.minPerf);
-            next.maxPerf = minU(next.maxPerf, br.maxPerf);
+            domainDemandMax = maxU(domainDemandMax, br.maxPerf);
             next.epp = minU(next.epp, br.epp);
         }
-        // Intersect safety ceilings without raising either sibling's maximum.
-        // lowestNonlinear is an efficiency threshold, not a hardware floor.
-        // If a ceiling is below either hardware lowest, no shared request is safe.
-        if (lo > next.maxPerf) { h = {}; continue; }
+        // Intersect safety ceilings without raising either sibling's maximum;
+        // combine sibling demand ceilings via max so an idle SMT sibling never
+        // throttles an active partner, then clamp to the intersected safety ceiling.
+        // If a safety ceiling is below either hardware lowest, no shared request is safe.
+        if (lo > domainSafety) { h = {}; continue; }
+        next.maxPerf = clampU(minU(domainDemandMax, domainSafety), lo, hi);
         next.minPerf = clampU(next.minPerf, lo, next.maxPerf);
         if (!h.pendingValid || !zencppc::sameRequest(h.pending, next)) {
             h.pending = next; h.pendingSinceMs = now; h.pendingValid = true;
@@ -370,8 +418,9 @@ bool tick(PolicyState &state, const Topology &top, const CpuSnapshot *cpus,
         const bool different = !h.valid || !zencppc::sameRequest(h.request, next);
         const bool settled = now - h.pendingSinceMs >= tun.relaxHoldMs;
         const bool send = different && batchReady &&
-            (!h.valid || boundsChanged || urgentChange(h.request, next) || settled);
-        if (send) { h.request = next; h.valid = true; }
+            (!h.valid || boundsChanged || urgentChange(h.request, next, h.safetyMax, domainSafety) || settled);
+        if (send) { h.request = next; h.safetyMax = domainSafety; h.valid = true; }
+        else if (!different && h.valid) { h.safetyMax = domainSafety; }
         // A capability shrink invalidates the old request until a batch can send
         // the replacement. Never present the obsolete range as a valid request.
         if (!h.valid || (boundsChanged && !send)) continue;

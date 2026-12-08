@@ -20,7 +20,7 @@ BUILD    := $(ROOT)/build
 
 NAME     := AMDZenPM
 BUNDLEID := com.dinovn.AMDZenPM
-VERSION  := 0.0.2
+VERSION  := 0.0.3
 SRCDIR   := $(ROOT)/AMDZenPM/src
 PLIST    := $(ROOT)/AMDZenPM/Info.plist
 KEXT     := $(BUILD)/$(NAME).kext
@@ -46,7 +46,7 @@ OBJS     := $(patsubst $(SRCDIR)/%.cpp,$(OBJDIR)/%.o,$(SRCS)) $(OBJDIR)/kmod_inf
 # load time; the SDK headers are vendored in third_party/ (BSD-3, see its README).
 SMC_NAME     := AMDZenSMC
 SMC_BUNDLEID := com.dinovn.AMDZenSMC
-SMC_VERSION  := 0.0.2
+SMC_VERSION  := 0.0.3
 SMC_SRCDIR   := $(ROOT)/AMDZenSMC/src
 SMC_PLIST    := $(ROOT)/AMDZenSMC/Info.plist
 SMC_KEXT     := $(BUILD)/$(SMC_NAME).kext
@@ -63,7 +63,23 @@ SMC_OBJS     := $(patsubst $(SMC_SRCDIR)/%.cpp,$(SMC_OBJDIR)/%.o,$(SMC_SRCS)) $(
 SMC_REPOS    := $(ROOT)/deps/VirtualSMC/VirtualSMC-1.3.9-RELEASE/Kexts \
                 $(ROOT)/deps/Lilu/Lilu-1.7.3-RELEASE $(BUILD)
 
-all: $(KEXT)/Contents/_CodeSignature/CodeResources $(SMC_KEXT)/Contents/_CodeSignature/CodeResources
+# ---- AMDZenHV.kext (native AMD-V / SVM backend for macOS Hypervisor.framework).
+HV_NAME      := AMDZenHV
+HV_BUNDLEID  := com.dinovn.AMDZenHV
+HV_VERSION   := 0.0.3
+HV_SRCDIR    := $(ROOT)/AMDZenHV/src
+HV_PLIST     := $(ROOT)/AMDZenHV/Info.plist
+HV_KEXT      := $(BUILD)/$(HV_NAME).kext
+HV_BIN       := $(HV_KEXT)/Contents/MacOS/$(HV_NAME)
+HV_OBJDIR    := $(BUILD)/obj/$(HV_NAME)
+HV_SRCS      := $(wildcard $(HV_SRCDIR)/*.cpp)
+HV_ASMS      := $(wildcard $(HV_SRCDIR)/*.S)
+HV_HDRS      := $(wildcard $(HV_SRCDIR)/*.h $(HV_SRCDIR)/*.hpp)
+HV_OBJS      := $(patsubst $(HV_SRCDIR)/%.cpp,$(HV_OBJDIR)/%.o,$(HV_SRCS)) \
+                $(patsubst $(HV_SRCDIR)/%.S,$(HV_OBJDIR)/%.o,$(HV_ASMS)) \
+                $(HV_OBJDIR)/kmod_info.o
+
+all: $(KEXT)/Contents/_CodeSignature/CodeResources $(SMC_KEXT)/Contents/_CodeSignature/CodeResources $(HV_KEXT)/Contents/_CodeSignature/CodeResources
 
 $(OBJDIR)/%.o: $(SRCDIR)/%.cpp $(HDRS)
 	@mkdir -p $(@D)
@@ -97,11 +113,34 @@ $(SMC_BIN): $(SMC_OBJS) $(SMC_PLIST)
 $(SMC_KEXT)/Contents/_CodeSignature/CodeResources: $(SMC_BIN)
 	codesign -f -s - $(SMC_KEXT)
 
+$(HV_OBJDIR)/%.o: $(HV_SRCDIR)/%.cpp $(HV_HDRS)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(HV_OBJDIR)/%.o: $(HV_SRCDIR)/%.S
+	@mkdir -p $(@D)
+	$(CC) -arch $(ARCH) -isysroot $(SDK) -mmacosx-version-min=$(MINOS) -mkernel -c $< -o $@
+
+$(HV_OBJDIR)/kmod_info.o: $(HV_SRCDIR)/kmod_info.c
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -DMODULE_NAME=$(HV_BUNDLEID) -DMODULE_VERSION='"$(HV_VERSION)"' -c $< -o $@
+
+$(HV_BIN): $(HV_OBJS) $(HV_PLIST)
+	@mkdir -p $(@D)
+	cp $(HV_PLIST) $(HV_KEXT)/Contents/Info.plist
+	$(CXX) $(LDFLAGS) $(HV_OBJS) -o $@
+
+$(HV_KEXT)/Contents/_CodeSignature/CodeResources: $(HV_BIN)
+	codesign -f -s - $(HV_KEXT)
+
 # Offline link check: every undefined symbol must resolve against the installed KCs
 # (AMDZenSMC: plus the VirtualSMC, Lilu and freshly built AMDZenPM bundles).
 check: all
 	sh $(ROOT)/tools/linkcheck.sh $(KEXT)
-	sh $(ROOT)/tools/linkcheck.sh $(SMC_KEXT) $(SMC_REPOS)
+	sh $(ROOT)/tools/linkcheck.sh $(HV_KEXT)
+	@if [ -d "$(ROOT)/deps/VirtualSMC" ] && [ -d "$(ROOT)/deps/Lilu" ]; then \
+	  sh $(ROOT)/tools/linkcheck.sh $(SMC_KEXT) $(SMC_REPOS); \
+	else echo "AMDZenSMC linkcheck skipped (deps/VirtualSMC or deps/Lilu not present)"; fi
 	@if otool -tV $(SMC_BIN) | grep -Eq '%([xyz]?mm[0-9]|st)'; then \
 	  echo "AMDZenSMC: SSE/AVX/x87/MMX instructions found (must be integer-only):"; \
 	  otool -tV $(SMC_BIN) | grep -E '%([xyz]?mm[0-9]|st)'; exit 1; \
@@ -118,7 +157,12 @@ test:
 kcheck:
 	$(MAKE) -C $(ROOT)/tests kcheck
 
+release: all
+	@rm -f $(BUILD)/AMDZen-$(VERSION).zip
+	cd $(BUILD) && zip -r -y AMDZen-$(VERSION).zip $(NAME).kext $(SMC_NAME).kext $(HV_NAME).kext
+	@echo "Packaged $(BUILD)/AMDZen-$(VERSION).zip"
+
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all check test kcheck clean
+.PHONY: all check test kcheck release clean

@@ -88,3 +88,22 @@ test-smc: $(BUILD)/test_smc_encode
 test: test-smc
 
 .PHONY: test-smc
+
+# ---- AMDZenHV: pure NPT page-table manager and Intel VMCS <-> AMD VMCB translator.
+HVSRC    := $(ROOT)/AMDZenHV/src
+
+$(BUILD)/test_npt: test_npt.cpp $(HVSRC)/NptTable.cpp $(HVSRC)/NptTable.hpp $(HVSRC)/SvmArch.hpp $(HVSRC)/HvAbi.hpp
+	@mkdir -p $(BUILD)
+	$(HOSTCXX) $(CXXFLAGS) -I$(HVSRC) test_npt.cpp $(HVSRC)/NptTable.cpp -o $@
+
+$(BUILD)/test_svm_vmcs: test_svm_vmcs.cpp $(HVSRC)/VmcsTranslator.cpp $(HVSRC)/VmcsTranslator.hpp $(HVSRC)/SvmArch.hpp $(HVSRC)/HvAbi.hpp
+	@mkdir -p $(BUILD)
+	$(HOSTCXX) $(CXXFLAGS) -I$(HVSRC) test_svm_vmcs.cpp $(HVSRC)/VmcsTranslator.cpp -o $@
+
+test-hv: $(BUILD)/test_npt $(BUILD)/test_svm_vmcs
+	$(BUILD)/test_npt
+	$(BUILD)/test_svm_vmcs
+
+test: test-hv
+
+.PHONY: test-hv
