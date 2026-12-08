@@ -8,9 +8,7 @@
 # Optional CLI flags:
 #   --version <tag>   Fetch a specific release tag (default: latest)
 #   --oc-dir <path>   Use a specific OpenCore directory (e.g. /Volumes/EFI/EFI/OC)
-#   --status          Print live kext / HV / emulator GPU status and exit
-#   --emu-gpu-on      Enable Android Emulator MoltenVK GPU fix and exit
-#   --emu-gpu-off     Restore stock Android Emulator GPU files and exit
+#   --status          Print live kext / HV status and exit
 #   -h, --help        Show help
 #
 set -euo pipefail
@@ -111,45 +109,8 @@ loaded_kext_version() {
     fi
 }
 
-detect_emulator_dir() {
-    local candidates=()
-    [[ -n "${ANDROID_HOME:-}" ]] && candidates+=("${ANDROID_HOME}/emulator")
-    [[ -n "${ANDROID_SDK_ROOT:-}" ]] && candidates+=("${ANDROID_SDK_ROOT}/emulator")
-    candidates+=("${HOME}/Library/Android/sdk/emulator")
-    for d in "${candidates[@]}"; do
-        if [[ -d "$d" && ( -f "$d/emulator" || -f "$d/emulator.real" ) ]]; then
-            echo "$d"
-            return 0
-        fi
-    done
-    return 1
-}
-
-emu_gpu_status() {
-    local emu_dir="$1"
-    if [[ -z "$emu_dir" || ! -d "$emu_dir" ]]; then
-        echo "not-found"
-        return
-    fi
-    local has_wrap=0 has_icd=0
-    if [[ -f "$emu_dir/emulator.real" ]] && grep -q 'ANDROID_EMU_SKIP_GPU_CHECKS=1' "$emu_dir/emulator" 2>/dev/null; then
-        has_wrap=1
-    fi
-    if grep -q 'libMoltenVK.dylib' "$emu_dir/lib64/vulkan/vk_swiftshader_icd.json" 2>/dev/null && \
-       grep -q 'libMoltenVK.dylib' "$emu_dir/lib64/gles_angle/vk_swiftshader_icd.json" 2>/dev/null; then
-        has_icd=1
-    fi
-    if (( has_wrap == 1 && has_icd == 1 )); then
-        echo "enabled"
-    elif (( has_wrap == 1 || has_icd == 1 )); then
-        echo "partial"
-    else
-        echo "stock"
-    fi
-}
-
 print_banner() {
-    local cpu macos hv_sup hv_st pm_ver smc_ver hv_ver emu_dir emu_st
+    local cpu macos hv_sup hv_st pm_ver smc_ver hv_ver
     cpu="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo 'Unknown CPU')"
     macos="$(sw_vers -productVersion 2>/dev/null || echo 'Unknown macOS')"
     hv_sup="$(sysctl -n kern.hv_support 2>/dev/null || echo '0')"
@@ -157,29 +118,27 @@ print_banner() {
     pm_ver="$(loaded_kext_version com.dinovn.AMDZenPM)"
     smc_ver="$(loaded_kext_version com.dinovn.AMDZenSMC)"
     hv_ver="$(loaded_kext_version com.dinovn.AMDZenHV)"
-    emu_dir="$(detect_emulator_dir || true)"
-    emu_st="$(emu_gpu_status "$emu_dir")"
 
     printf '\n%s============================================================%s\n' "$BOLD$CYAN" "$RESET"
     printf '%s  AMDZen Interactive Installer & Updater%s  (%s)\n' "$BOLD" "$RESET" "$REPO"
     printf '%s============================================================%s\n' "$BOLD$CYAN" "$RESET"
-    printf '  CPU          : %s\n' "$cpu"
-    printf '  macOS        : %s (%s)\n' "$macos" "$(uname -m)"
-    printf '  AMDZenPM     : %s\n' "${pm_ver:+${GREEN}loaded v${pm_ver}${RESET}}"
-    [[ -z "$pm_ver" ]] && printf '\033[1A\r  AMDZenPM     : %snot loaded%s\n' "$DIM" "$RESET"
-    printf '  AMDZenSMC    : %s\n' "${smc_ver:+${GREEN}loaded v${smc_ver}${RESET}}"
-    [[ -z "$smc_ver" ]] && printf '\033[1A\r  AMDZenSMC    : %snot loaded%s\n' "$DIM" "$RESET"
-    if [[ -n "$hv_ver" ]]; then
-        printf '  AMDZenHV     : %sloaded v%s%s (status=%s, kern.hv_support=%s)\n' "$GREEN" "$hv_ver" "$RESET" "$hv_st" "$hv_sup"
+    printf '  CPU       : %s\n' "$cpu"
+    printf '  macOS     : %s (%s)\n' "$macos" "$(uname -m)"
+    if [[ -n "$pm_ver" ]]; then
+        printf '  AMDZenPM  : %sloaded v%s%s\n' "$GREEN" "$pm_ver" "$RESET"
     else
-        printf '  AMDZenHV     : %snot loaded%s (kern.hv_support=%s)\n' "$DIM" "$RESET" "$hv_sup"
+        printf '  AMDZenPM  : %snot loaded%s\n' "$DIM" "$RESET"
     fi
-    case "$emu_st" in
-        enabled)   printf '  Emulator GPU : %sMoltenVK hardware GPU enabled%s (%s)\n' "$GREEN" "$RESET" "$emu_dir" ;;
-        partial)   printf '  Emulator GPU : %spartially applied%s (%s)\n' "$YELLOW" "$RESET" "$emu_dir" ;;
-        stock)     printf '  Emulator GPU : %sstock SwiftShader CPU%s (%s)\n' "$DIM" "$RESET" "$emu_dir" ;;
-        not-found) printf '  Emulator GPU : %sAndroid SDK emulator not detected%s\n' "$DIM" "$RESET" ;;
-    esac
+    if [[ -n "$smc_ver" ]]; then
+        printf '  AMDZenSMC : %sloaded v%s%s\n' "$GREEN" "$smc_ver" "$RESET"
+    else
+        printf '  AMDZenSMC : %snot loaded%s\n' "$DIM" "$RESET"
+    fi
+    if [[ -n "$hv_ver" ]]; then
+        printf '  AMDZenHV  : %sloaded v%s%s (status=%s, kern.hv_support=%s)\n' "$GREEN" "$hv_ver" "$RESET" "$hv_st" "$hv_sup"
+    else
+        printf '  AMDZenHV  : %snot loaded%s (kern.hv_support=%s)\n' "$DIM" "$RESET" "$hv_sup"
+    fi
     printf '%s------------------------------------------------------------%s\n' "$DIM" "$RESET"
 }
 
@@ -681,134 +640,6 @@ do_uninstall() {
     ok "Uninstall complete! Reboot macOS to finish."
 }
 
-# ---- Android Emulator MoltenVK Hardware GPU Fix (macOS x86_64) ----
-resolve_emu_dir_interactive() {
-    local detected=""
-    detected="$(detect_emulator_dir || true)"
-    if [[ -n "$detected" ]]; then
-        echo "$detected"
-        return 0
-    fi
-    local custom=""
-    prompt_read custom "Android SDK emulator directory (e.g. ~/Library/Android/sdk/emulator): " ""
-    custom="${custom/#\~/$HOME}"
-    if [[ -z "$custom" || ! -d "$custom" ]]; then
-        err "Directory not found: ${custom}"
-        return 1
-    fi
-    echo "$custom"
-}
-
-do_emu_gpu_enable() {
-    local emu_dir="${1:-}"
-    if [[ -z "$emu_dir" ]]; then
-        emu_dir="$(resolve_emu_dir_interactive)" || return 1
-    fi
-
-    local mvk="${emu_dir}/lib64/vulkan/libMoltenVK.dylib"
-    local icd1="${emu_dir}/lib64/vulkan/vk_swiftshader_icd.json"
-    local icd2="${emu_dir}/lib64/gles_angle/vk_swiftshader_icd.json"
-    local emu_bin="${emu_dir}/emulator"
-    local emu_real="${emu_dir}/emulator.real"
-
-    if [[ ! -f "$mvk" ]]; then
-        err "libMoltenVK.dylib not found at ${mvk}"
-        return 1
-    fi
-    if [[ ! -f "$emu_bin" && ! -f "$emu_real" ]]; then
-        err "emulator binary not found in ${emu_dir}"
-        return 1
-    fi
-
-    # 1. Wrap emulator -> emulator.real (keeps original Google signature + Hypervisor entitlement)
-    if [[ ! -f "$emu_real" ]]; then
-        mv "$emu_bin" "$emu_real"
-    fi
-    cat > "$emu_bin" << 'EOF'
-#!/bin/zsh
-export ANDROID_EMU_SKIP_GPU_CHECKS=1
-exec -a "$0" "${0:A:h}/emulator.real" "$@"
-EOF
-    chmod +x "$emu_bin"
-
-    # 2. Redirect SwiftShader Vulkan ICD JSONs to MoltenVK (with .bak backups)
-    if [[ -f "$icd1" ]]; then
-        [[ -f "${icd1}.bak" ]] || cp "$icd1" "${icd1}.bak"
-        cat > "$icd1" << 'EOF'
-{
-    "file_format_version" : "1.0.0",
-    "ICD": {
-        "library_path": "./libMoltenVK.dylib",
-        "api_version" : "1.4.0",
-        "is_portability_driver" : true
-    }
-}
-EOF
-    fi
-
-    if [[ -f "$icd2" ]]; then
-        [[ -f "${icd2}.bak" ]] || cp "$icd2" "${icd2}.bak"
-        cat > "$icd2" << 'EOF'
-{
-    "file_format_version" : "1.0.0",
-    "ICD": {
-        "library_path": "../vulkan/libMoltenVK.dylib",
-        "api_version" : "1.4.0",
-        "is_portability_driver" : true
-    }
-}
-EOF
-    fi
-
-    ok "Enabled Android Emulator MoltenVK hardware GPU fix in ${emu_dir}"
-    info "Stop & Start your AVD in Android Studio to apply (no global env vars modified)."
-}
-
-do_emu_gpu_disable() {
-    local emu_dir="${1:-}"
-    if [[ -z "$emu_dir" ]]; then
-        emu_dir="$(resolve_emu_dir_interactive)" || return 1
-    fi
-
-    local icd1="${emu_dir}/lib64/vulkan/vk_swiftshader_icd.json"
-    local icd2="${emu_dir}/lib64/gles_angle/vk_swiftshader_icd.json"
-    local emu_bin="${emu_dir}/emulator"
-    local emu_real="${emu_dir}/emulator.real"
-
-    if [[ -f "$emu_real" ]]; then
-        mv -f "$emu_real" "$emu_bin"
-        ok "Restored original ${emu_bin}"
-    fi
-    if [[ -f "${icd1}.bak" ]]; then
-        mv -f "${icd1}.bak" "$icd1"
-        ok "Restored ${icd1}"
-    fi
-    if [[ -f "${icd2}.bak" ]]; then
-        mv -f "${icd2}.bak" "$icd2"
-        ok "Restored ${icd2}"
-    fi
-    ok "Restored stock Android Emulator GPU configuration."
-}
-
-do_emu_gpu_menu() {
-    local emu_dir=""
-    emu_dir="$(detect_emulator_dir || true)"
-    local st
-    st="$(emu_gpu_status "$emu_dir")"
-    printf '\n%sAndroid Emulator GPU Fix (MoltenVK on macOS x86_64)%s\n' "$BOLD" "$RESET"
-    printf '  Status: %s%s%s (%s)\n' "$CYAN" "$st" "$RESET" "${emu_dir:-not detected}"
-    printf '  %s1)%s Enable MoltenVK hardware GPU fix (bypass x86_64 SwiftShader lock)\n' "$CYAN" "$RESET"
-    printf '  %s2)%s Disable / Restore stock SwiftShader files\n' "$CYAN" "$RESET"
-    printf '  %s0)%s Back\n' "$CYAN" "$RESET"
-    local ans=""
-    prompt_read ans "Choose [0]: " "0"
-    case "$ans" in
-        1) do_emu_gpu_enable "$emu_dir" ;;
-        2) do_emu_gpu_disable "$emu_dir" ;;
-        *) return 0 ;;
-    esac
-}
-
 # ---- CLI Arg Parsing ----
 usage() {
     cat << EOF
@@ -821,22 +652,18 @@ Usage:
 Options:
   --version <tag>   Fetch a specific GitHub Release tag (default: latest)
   --oc-dir <path>   Target OpenCore directory (e.g. /Volumes/EFI/EFI/OC)
-  --status          Show live AMDZenPM / AMDZenHV / Emulator GPU status
-  --emu-gpu-on      Enable Android Emulator MoltenVK hardware GPU fix
-  --emu-gpu-off     Restore stock Android Emulator GPU files
+  --status          Show live AMDZenPM / AMDZenSMC / AMDZenHV status
   -h, --help        Show this help message
 EOF
 }
 
 while (( $# > 0 )); do
     case "$1" in
-        --version)     REQUESTED_VERSION="${2:-}"; shift 2 ;;
-        --oc-dir)      PRESET_OC_DIR="${2:-}"; shift 2 ;;
-        --status)      ACTION="status"; shift ;;
-        --emu-gpu-on)  ACTION="emu-on"; shift ;;
-        --emu-gpu-off) ACTION="emu-off"; shift ;;
-        -h|--help)     usage; exit 0 ;;
-        *)             err "Unknown option: $1"; usage; exit 1 ;;
+        --version) REQUESTED_VERSION="${2:-}"; shift 2 ;;
+        --oc-dir)  PRESET_OC_DIR="${2:-}"; shift 2 ;;
+        --status)  ACTION="status"; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *)         err "Unknown option: $1"; usage; exit 1 ;;
     esac
 done
 
@@ -847,19 +674,17 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exit 1
 fi
 
-case "$ACTION" in
-    status)  show_detailed_status; exit 0 ;;
-    emu-on)  do_emu_gpu_enable; exit $? ;;
-    emu-off) do_emu_gpu_disable; exit $? ;;
-esac
+if [[ "$ACTION" == "status" ]]; then
+    show_detailed_status
+    exit 0
+fi
 
 # ---- Interactive Main Menu ----
 while true; do
     print_banner
     printf '  %s1)%s Install / Update AMDZen kexts from GitHub Releases\n' "$CYAN" "$RESET"
     printf '  %s2)%s Uninstall AMDZen kexts from OpenCore EFI\n' "$CYAN" "$RESET"
-    printf '  %s3)%s Android Emulator GPU fix (MoltenVK on/off)\n' "$CYAN" "$RESET"
-    printf '  %s4)%s Show detailed live status\n' "$CYAN" "$RESET"
+    printf '  %s3)%s Show detailed live status\n' "$CYAN" "$RESET"
     printf '  %s0)%s Exit\n\n' "$CYAN" "$RESET"
 
     choice=""
@@ -867,8 +692,7 @@ while true; do
     case "$choice" in
         1) do_install_update || true ;;
         2) do_uninstall || true ;;
-        3) do_emu_gpu_menu || true ;;
-        4) show_detailed_status ;;
+        3) show_detailed_status ;;
         0|q|Q) exit 0 ;;
         *) warn "Invalid option: ${choice}" ;;
     esac

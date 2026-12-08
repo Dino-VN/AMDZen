@@ -20,17 +20,16 @@ Register details and Linux sources are in `docs/research/`.
 
 ## Quick Install / Update (Interactive CLI)
 
-Install, update, or uninstall prebuilt `AMDZenPM.kext`, `AMDZenSMC.kext`, and `AMDZenHV.kext` directly from GitHub Releases into your OpenCore EFI (with automatic `config.plist` backup/update and optional Android Emulator MoltenVK GPU fix):
+Install, update, or uninstall prebuilt `AMDZenPM.kext`, `AMDZenSMC.kext`, and `AMDZenHV.kext` directly from GitHub Releases into your OpenCore EFI (with automatic `config.plist` backup and update):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Dino-VN/AMDZen/main/install.sh | bash
 ```
 
-Optional non-interactive flags:
+Optional flags:
 - `--version v0.0.3` — fetch a specific GitHub Release tag
 - `--oc-dir /Volumes/EFI/EFI/OC` — target a specific OpenCore directory
-- `--status` — print live loaded kexts, `kern.hv_support`, and emulator GPU status
-- `--emu-gpu-on` / `--emu-gpu-off` — toggle the per-emulator MoltenVK hardware GPU fix (bypasses Android Emulator's x86_64 macOS SwiftShader lock without touching global environment variables)
+- `--status` — print live loaded kexts and `kern.hv_support` / `kern.amdzenhv` status
 
 ## Build
 
@@ -200,4 +199,3 @@ If CC6 works, `cores_power_mw` in mode 3 should be well below the HLT value, and
   2. Run the interactive installer (`curl -fsSL https://raw.githubusercontent.com/Dino-VN/AMDZen/main/install.sh | bash`), or manually copy `build/AMDZenHV.kext` to `EFI/OC/Kexts` and add it to `Kernel → Add` (`MinKernel` 20.0.0; does not require Lilu or any boot-args).
   3. Reboot and verify `sysctl kern.hv_support kern.amdzenhv` reports `kern.hv_support: 1` and `kern.amdzenhv.status: active`.
   4. **Emergency kill-switch (optional):** add `-amdzenhvoff` to `boot-args` to disable loading completely.
-- **Android Emulator GPU acceleration on x86_64 macOS:** Android Emulator 37.x forces CPU SwiftShader software rendering on Intel/x86_64 macOS even when a Metal GPU is present. Use option **3** in `install.sh` (or `--emu-gpu-on`) to enable MoltenVK hardware rendering scoped strictly to the emulator binary and its ICD JSONs (reversible via `--emu-gpu-off`).
