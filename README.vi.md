@@ -86,7 +86,7 @@ Script sẽ làm hộ bạn:
 
 Các cờ tùy chọn (khi chạy `./install.sh` hoặc `curl ... | bash -s -- <cờ>`):
 `--dry-run` xem trước không ghi, `--force` cài lại dù trùng phiên bản,
-`--version v0.0.3` chọn bản phát hành cụ thể, `--efi /Volumes/EFI` chỉ định sẵn EFI,
+`--version v0.0.4` chọn bản phát hành cụ thể, `--efi /Volumes/EFI` chỉ định sẵn EFI,
 `--status` xem trạng thái kext đang nạp.
 
 ### Cài đặt thủ công

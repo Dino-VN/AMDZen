@@ -24,7 +24,7 @@
 //
 
 .text
-.align 16
+.p2align 4
 .globl _svm_vmrun_trampoline
 _svm_vmrun_trampoline:
     // Save host callee-saved registers

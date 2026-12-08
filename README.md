@@ -86,7 +86,7 @@ What the installer does for you:
 
 Useful flags (when running `./install.sh` or `curl ... | bash -s -- <flags>`):
 `--dry-run` previews changes without writing, `--force` reinstalls the same version,
-`--version v0.0.3` fetches a specific release, `--efi /Volumes/EFI` skips EFI selection,
+`--version v0.0.4` fetches a specific release, `--efi /Volumes/EFI` skips EFI selection,
 `--status` prints live kext and hypervisor status.
 
 ### Manual install

@@ -20,7 +20,7 @@ BUILD    := $(ROOT)/build
 
 NAME     := AMDZenPM
 BUNDLEID := com.dinovn.AMDZenPM
-VERSION  := 0.0.3
+VERSION  := 0.0.4
 SRCDIR   := $(ROOT)/AMDZenPM/src
 PLIST    := $(ROOT)/AMDZenPM/Info.plist
 KEXT     := $(BUILD)/$(NAME).kext
@@ -46,7 +46,7 @@ OBJS     := $(patsubst $(SRCDIR)/%.cpp,$(OBJDIR)/%.o,$(SRCS)) $(OBJDIR)/kmod_inf
 # load time; the SDK headers are vendored in third_party/ (BSD-3, see its README).
 SMC_NAME     := AMDZenSMC
 SMC_BUNDLEID := com.dinovn.AMDZenSMC
-SMC_VERSION  := 0.0.3
+SMC_VERSION  := 0.0.4
 SMC_SRCDIR   := $(ROOT)/AMDZenSMC/src
 SMC_PLIST    := $(ROOT)/AMDZenSMC/Info.plist
 SMC_KEXT     := $(BUILD)/$(SMC_NAME).kext
@@ -66,7 +66,7 @@ SMC_REPOS    := $(ROOT)/deps/VirtualSMC/VirtualSMC-1.3.9-RELEASE/Kexts \
 # ---- AMDZenHV.kext (native AMD-V / SVM backend for macOS Hypervisor.framework).
 HV_NAME      := AMDZenHV
 HV_BUNDLEID  := com.dinovn.AMDZenHV
-HV_VERSION   := 0.0.3
+HV_VERSION   := 0.0.4
 HV_SRCDIR    := $(ROOT)/AMDZenHV/src
 HV_PLIST     := $(ROOT)/AMDZenHV/Info.plist
 HV_KEXT      := $(BUILD)/$(HV_NAME).kext
@@ -145,6 +145,10 @@ check: all
 	  echo "AMDZenSMC: SSE/AVX/x87/MMX instructions found (must be integer-only):"; \
 	  otool -tV $(SMC_BIN) | grep -E '%([xyz]?mm[0-9]|st)'; exit 1; \
 	else echo "AMDZenSMC: no SSE/AVX/x87/MMX instructions"; fi
+	@if otool -l $(HV_BIN) | awk '/sectname __text/{f=1} f && /align /{print $$2; exit}' | grep -vqE '^2\^([0-9]|1[0-2])$$'; then \
+	  echo "AMDZenHV: __text section alignment exceeds 4KB (would break OpenCore/kxld relocation!):"; \
+	  otool -l $(HV_BIN) | grep -A6 'sectname __text'; exit 1; \
+	else echo "AMDZenHV: __text alignment <= 4KB OK"; fi
 
 test:
 	@if [ -f $(ROOT)/tests/Makefile ]; then \
