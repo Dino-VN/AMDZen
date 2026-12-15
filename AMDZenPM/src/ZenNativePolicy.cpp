@@ -172,17 +172,17 @@ Tunables tunablesForProfile(CpuProfile profile) {
             t.boostMaxBusyThreshold = 350;
             break;
         case kProfileMobilePerf:
-            t.baseEpp = 112;
+            t.baseEpp = 128;
             t.realtimeEpp = 32;
-            t.backgroundEpp = 208;
-            t.lowPowerEpp = 224;
+            t.backgroundEpp = 224;
+            t.lowPowerEpp = 240;
             t.batteryEpp = 176;
             t.realtimeMinPct = 80;
-            t.busyBoostThreshold = 300;
+            t.busyBoostThreshold = 400;
             t.busyBoostEpp = 0;
             t.rtFloorBusyThreshold = 250;
-            t.idleMaxBusyThreshold = 80;
-            t.boostMaxBusyThreshold = 200;
+            t.idleMaxBusyThreshold = 100;
+            t.boostMaxBusyThreshold = 250;
             break;
         case kProfileWorkstation:
             t.baseEpp = 112;
@@ -337,7 +337,9 @@ zencppc::Request decide(const CpuSnapshot &cpu, bool recentRT, bool recentForegr
                         static_cast<uint64_t>(c.nominal) * minU(t.realtimeMinPct, 100) / 100));
         }
         r.epp = minU(epp(t.baseEpp), epp(t.realtimeEpp));
-    } else if (isBg) {
+    } else if (isBg || (cpu.observed && cpu.busyObserved && cpu.busyPermille < t.idleMaxBusyThreshold)) {
+        // Also relax EPP to backgroundEpp on truly quiet (< idleMaxBusyThreshold) cores
+        // so cppc-msr CPUs (laptops, Zen 4/5) stop spiking Vcore on 2-5% timer/UI ticks.
         r.epp = maxU(r.epp, epp(t.backgroundEpp));
     }
     if (heavyLoad) {

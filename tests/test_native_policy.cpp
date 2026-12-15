@@ -383,10 +383,11 @@ static void busy_scaled_max_perf_tiers_and_optouts() {
     EQ(decide(idle, false, false, sys, c, t).maxPerf, c.highest);
     t.baseEpp = 128;
 
-    // Normal foreground tiers: <80 -> lowestNonlinear, 80..199 -> nominal, >=200 -> highest.
+    // Normal foreground tiers: <80 -> lowestNonlinear + relaxed backgroundEpp (cool quiet cores),
+    // 80..199 -> nominal + baseEpp, >=200 -> highest, >=300 -> EPP=0 + nominal floor.
     idle.busyPermille = 79;
     auto r = decide(idle, false, false, sys, c, t);
-    EQ(r.maxPerf, c.lowestNonlinear); EQ(r.minPerf, c.lowest); legal(r, c);
+    EQ(r.maxPerf, c.lowestNonlinear); EQ(r.minPerf, c.lowest); EQ(r.epp, 192u); legal(r, c);
 
     CpuSnapshot mid = idle; mid.busyPermille = 80;
     r = decide(mid, false, false, sys, c, t);
@@ -476,11 +477,11 @@ static void busy_scaled_smt_ewma_and_asymmetric_relax() {
     EQ(f.out.changedCount, 0u); EQ(f.out.requests[0].maxPerf, 200u);
     f.run(500); // elapsed 150 < 200
     EQ(f.out.changedCount, 0u); EQ(f.out.requests[0].maxPerf, 200u);
-    f.run(550); // elapsed 200 >= 200 -> drops cleanly to lowestNonlinear (60)
+    f.run(550); // elapsed 200 >= 200 -> drops cleanly to lowestNonlinear (60) + relaxed EPP (192)
     EQ(f.out.changedCount, 2u);
     EQ(f.out.requests[0].maxPerf, 60u);
     EQ(f.out.requests[0].minPerf, 20u);
-    EQ(f.out.requests[0].epp, 128u);
+    EQ(f.out.requests[0].epp, 192u);
 }
 static void safety_caps_bypass_relax_hold() {
     Fixture f; f.cpus[0] = f.cpus[1] = sample(kUrgencyRealtime); f.run(0);
@@ -669,7 +670,8 @@ static void cpu_profile_detection_and_tunables() {
     const Tunables ws = tunablesForProfile(kProfileWorkstation);
     CHECK(eco.batteryEpp > desk.batteryEpp);
     CHECK(perf.batteryEpp > desk.batteryEpp);
-    CHECK(perf.baseEpp < desk.baseEpp);
+    CHECK(perf.backgroundEpp > desk.backgroundEpp);
+    CHECK(perf.busyBoostThreshold > desk.busyBoostThreshold);
     CHECK(ws.busyBoostThreshold >= desk.busyBoostThreshold);
     EQ(recommendedIdleThresholdUs(kProfileMobileEco), 40u);
     EQ(recommendedIdleThresholdUs(kProfileMobilePerf), 75u);

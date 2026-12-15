@@ -293,6 +293,18 @@ int sysctlThermalCap SYSCTL_HANDLER_ARGS {
     return ioReturnToErrno(pm->setThermalCapMode((uint32_t)nv));
 }
 
+// kern.amdzen.tjmax_c: read active TjMax (C); write 0 (model default) or 50..115 C.
+int sysctlTjMax SYSCTL_HANDLER_ARGS {
+    PmRef ref;
+    AMDZenPM *pm = ref.pm;
+    if (!pm) return ENXIO;
+    int nv = (int)pm->getTjMaxC();
+    int err = sysctl_handle_int(oidp, &nv, 0, req);
+    if (err || !req->newptr) return err;
+    if (nv < 0 || (nv != 0 && (nv < 50 || nv > 115))) return EINVAL;
+    return ioReturnToErrno(pm->setTjMaxC((uint32_t)nv));
+}
+
 // kern.amdzen.profile: read active profile; write auto|desktop|mobile-perf|mobile-eco|workstation.
 int sysctlProfile SYSCTL_HANDLER_ARGS {
     PmRef ref;
@@ -430,6 +442,7 @@ ZEN_SYSCTL_PROC(ZEN_NODE, OID_AUTO, native_low_power_mode, RO_STR, nullptr, kNat
 ZEN_SYSCTL_PROC(ZEN_NODE, OID_AUTO, lpm, RW_INT, nullptr, 0, sysctlLpm, "I", "Low power mode override: -1 auto, 0 off, 1 on");
 ZEN_SYSCTL_PROC(ZEN_NODE, OID_AUTO, ac_power, RW_INT, nullptr, 0, sysctlAcPower, "I", "AC power override: -1 auto, 0 battery, 1 ac");
 ZEN_SYSCTL_PROC(ZEN_NODE, OID_AUTO, thermal_cap, RW_INT, nullptr, 0, sysctlThermalCap, "I", "Thermal cap mode: 0 off, 1 macos, 2 tdie, 3 auto");
+ZEN_SYSCTL_PROC(ZEN_NODE, OID_AUTO, tjmax_c, RW_INT, nullptr, 0, sysctlTjMax, "I", "Thermal cap TjMax in C (0 = CPU default, 50..115)");
 ZEN_SYSCTL_PROC(ZEN_NODE, OID_AUTO, profile, RW_STR, nullptr, 0, sysctlProfile, "A", "CPU power profile (auto|desktop|mobile-perf|mobile-eco|workstation)");
 ZEN_SYSCTL_PROC(ZEN_NODE, OID_AUTO, native_rt_active, RO_INT, nullptr, kNativeRt, sysctlNative, "I", "CPUs with current/recent RT urgency (100 ms hold)");
 ZEN_SYSCTL_PROC(ZEN_NODE, OID_AUTO, native_rt_mask, RO_U64, nullptr, kNativeRtMask, sysctlNative, "QU", "Per-XNU-CPU current/recent RT urgency mask");
@@ -445,7 +458,7 @@ static struct sysctl_oid *const kZenOids[] = {
     &ZEN_OID(cppc_highest), &ZEN_OID(cppc_nominal), &ZEN_OID(cppc_lowest_nonlinear), &ZEN_OID(cppc_lowest),
     &ZEN_OID(cppc_min), &ZEN_OID(cppc_max), &ZEN_OID(cppc_epp), &ZEN_OID(cppc_requests),
     &ZEN_OID(native_ac_power), &ZEN_OID(native_thermal), &ZEN_OID(native_low_power_mode), &ZEN_OID(lpm),
-    &ZEN_OID(ac_power), &ZEN_OID(thermal_cap), &ZEN_OID(profile),
+    &ZEN_OID(ac_power), &ZEN_OID(thermal_cap), &ZEN_OID(tjmax_c), &ZEN_OID(profile),
     &ZEN_OID(native_rt_active), &ZEN_OID(native_rt_mask), &ZEN_OID(native_urgency_active),
 };
 

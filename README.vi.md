@@ -159,6 +159,7 @@ Thứ tự ưu tiên của `AMDZenPM`: boot-arg → khóa trong `Info.plist → 
 | `amdzen.ac=-1\|0\|1` | Ghi đè nguồn AC (`-1` tự động từ macOS, `0` pin, `1` nguồn AC) |
 | `amdzen.lpm=-1\|0\|1` | Ghi đè Chế độ Nguồn điện Thấp (`-1` tự động, `0` tắt, `1` bật) |
 | `amdzen.thermal=0..3` | Nguồn giới hạn nhiệt: `0` tắt, `1` cảnh báo macOS, `2` `Tdie` thực, `3` tự động (mặc định) |
+| `amdzen.tjmax=<°C>` | Đặt ngưỡng `TjMax` tùy chỉnh theo °C (`50..115`; mặc định theo từng dòng CPU) |
 | `amdzen.period=<ms>` | Chu kỳ lấy mẫu governor cũ (mặc định `40`) |
 | `amdzen.force=1` | Giành quyền điều khiển dù có kext xung đột |
 | `amdzen.smn=1` | Vẫn đọc SMN khi có kext xung đột (có rủi ro) |

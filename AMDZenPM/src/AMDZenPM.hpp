@@ -86,6 +86,8 @@ public:
     int32_t  getAcPowerMode();
     IOReturn setThermalCapMode(uint32_t mode); // 0 off, 1 macos, 2 tdie, 3 auto
     uint32_t getThermalCapMode();
+    IOReturn setTjMaxC(uint32_t degC);       // 0 = model default, else 50..115 C
+    uint32_t getTjMaxC();
     IOReturn setProfile(uint32_t profile);
     void     getProfile(uint32_t *requested, uint32_t *active);
 

@@ -59,6 +59,7 @@ enum GateOp : uint32_t {
     kGateSetAcPower,       // a1 = (intptr_t)-1 / 0 / 1
     kGateSetThermalCap,    // a1 = ThermalCapMode (0..3)
     kGateSetProfile,       // a1 = CpuProfile (0..4)
+    kGateSetTjMax,         // a1 = degC (0 = model default, 50..115)
 };
 
 const char *const kConflictClasses[] = {
@@ -436,6 +437,9 @@ void AMDZenPM::loadConfig() {
     iv = -1;
     if (PE_parse_boot_argn("amdzen.thermal", &iv, sizeof(iv)) && iv >= 0 && iv <= (int32_t)zennative::kThermalCapAuto)
         thermalCapMode = (uint32_t)iv;
+    iv = 0;
+    if (PE_parse_boot_argn("amdzen.tjmax", &iv, sizeof(iv)) && iv >= 50 && iv <= 115)
+        tjMax_mC = (uint32_t)iv * 1000u;
     iv = 0;
     if (PE_parse_boot_argn("amdzen.period", &iv, sizeof(iv)) && iv > 0) governorPeriodMs = clampU((uint32_t)iv, 4, 1000);
     iv = -1;
@@ -1688,8 +1692,9 @@ void AMDZenPM::setupIdle() {
     hc.mwait = idleMwait;
     hc.thresholdTicks = zen::usToTscTicks(idleThresholdUs, cpu.tscHz());
     hc.thresholdNs = (uint64_t)idleThresholdUs * 1000ull;
-    hc.pollTicks = zen::usToTscTicks(3, cpu.tscHz());
-    hc.pollEwmaMax = zen::usToTscTicks(15, cpu.tscHz());
+    const uint32_t pollUs = (__atomic_load_n(&profileActive, __ATOMIC_RELAXED) == zennative::kProfileMobileEco) ? 0u : 1u;
+    hc.pollTicks = zen::usToTscTicks(pollUs, cpu.tscHz());
+    hc.pollEwmaMax = zen::usToTscTicks(10, cpu.tscHz());
     hc.ncpu = minU(cpu.topo().ncpu, AMDZEN_MAX_CPUS);
     hc.deepLatencyNs = (uint64_t)zen::idleDeepLatencyUs(cst, cstCount, idlePort.cstIndex) * 1000ull;
 
@@ -2057,6 +2062,18 @@ IOReturn AMDZenPM::gatedAction(OSObject *owner, void *opArg, void *a1, void *a2,
             zennative::profileName(static_cast<zennative::CpuProfile>(req)));
         return kIOReturnSuccess;
     }
+    case kGateSetTjMax: {
+        uint32_t c = (uint32_t)(uintptr_t)a1;
+        if (c != 0 && (c < 50 || c > 115)) return kIOReturnBadArgument;
+        const uint32_t mC = c ? c * 1000u : self->model.defaultTjMax_mC;
+        __atomic_store_n(&self->tjMax_mC, mC, __ATOMIC_RELAXED);
+        in->tjMax_mC = mC;
+        self->removeProperty("CPUInfo");
+        self->publishProperties();
+        if (self->backend == kAMDZenBackendCppcPcc || self->backend == kAMDZenBackendCppcMsr) self->nativeNudge();
+        LOG("tjmax -> %u C%s", mC / 1000u, c == 0 ? " (default)" : "");
+        return kIOReturnSuccess;
+    }
     default:
         break;
     }
@@ -2310,6 +2327,15 @@ IOReturn AMDZenPM::setThermalCapMode(uint32_t mode) {
 
 uint32_t AMDZenPM::getThermalCapMode() {
     return __atomic_load_n(&thermalCapMode, __ATOMIC_RELAXED);
+}
+
+IOReturn AMDZenPM::setTjMaxC(uint32_t degC) {
+    if (degC != 0 && (degC < 50 || degC > 115)) return kIOReturnBadArgument;
+    return runGated(kGateSetTjMax, (void *)(uintptr_t)degC);
+}
+
+uint32_t AMDZenPM::getTjMaxC() {
+    return __atomic_load_n(&tjMax_mC, __ATOMIC_RELAXED) / 1000u;
 }
 
 IOReturn AMDZenPM::setProfile(uint32_t profile) {

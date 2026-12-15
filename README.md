@@ -160,6 +160,7 @@ Settings for `AMDZenPM` are applied in order of priority: boot-arg, then keys in
 | `amdzen.ac=-1\|0\|1` | AC power override (`-1` auto from macOS, `0` battery, `1` AC) |
 | `amdzen.lpm=-1\|0\|1` | Low Power Mode override (`-1` auto, `0` off, `1` on) |
 | `amdzen.thermal=0..3` | Thermal cap source: `0` off, `1` macOS warning, `2` real CPU `Tdie`, `3` auto (default) |
+| `amdzen.tjmax=<°C>` | Custom `TjMax` thermal cap target in °C (`50..115`; default follows detected CPU model) |
 | `amdzen.period=<ms>` | Legacy governor sampling period (default `40`) |
 | `amdzen.force=1` | Take control even when a conflicting kext is loaded |
 | `amdzen.smn=1` | Read SMN sensors even when a conflicting kext is loaded (risky) |
