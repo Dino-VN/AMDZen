@@ -1,4 +1,4 @@
 build/
 deps/
-build-probe/build/
+tests/build/
 .DS_Store

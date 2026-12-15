@@ -487,7 +487,7 @@ IOReturn AMDZenPM::nativeGateAction(OSObject *owner, void *op, void *a1, void *,
     if (r.degraded && !self->blockReason) self->blockReason = kAMDZenBlockPccFailed;
     d.stage = r.degraded ? kDegraded : (r.ready ? kActive : kFallback);
     self->nativeIntervalMs = (r.ready && !r.degraded && !r.boot && r.quietTicks >= 10 && d.rtActive == 0)
-        ? 200u : 50u;
+        ? 100u : 50u;
     self->info->backend = self->backend; self->info->controlBlockReason = self->blockReason;
     if (r.boot || reportFailure) {
         self->removeProperty("CPUInfo");
@@ -582,17 +582,23 @@ bool AMDZenPM::nativeStepCppcMsr() {
 
     const uint32_t lowest = info->cppcLowest;
     const uint32_t nominal = info->cppcNominal >= lowest ? info->cppcNominal : lowest;
-    uint32_t highest = info->cppcEffectiveHighest ? info->cppcEffectiveHighest : info->cppcHighest;
-    if (highest < nominal) highest = nominal;
+    uint32_t defaultHighest = info->cppcHighest ? info->cppcHighest : info->cppcEffectiveHighest;
+    if (defaultHighest < nominal) defaultHighest = nominal;
     uint32_t lnl = info->cppcLowestNonlinear;
     if (lnl < lowest || lnl > nominal) lnl = lowest;
-    const zencppc::Caps sharedCap {highest, nominal, lnl, lowest, info->baseFreqMHz, 0};
-    if (!zennative::validCaps(sharedCap)) return false;
+    const zencppc::Caps baseCap {defaultHighest, nominal, lnl, lowest, info->baseFreqMHz, 0};
+    if (!zennative::validCaps(baseCap)) return false;
 
     r.topology.cpuCount = ncpu;
     for (uint32_t c = 0; c < ncpu; ++c) {
-        r.topology.domainOfCpu[c] = tp.coreOfCpu[c];
-        r.caps[c] = sharedCap;
+        const uint16_t core = tp.coreOfCpu[c];
+        r.topology.domainOfCpu[c] = core;
+        // Use each core's true hardware CAP1.HighestPerf (stored in cppcRank[]) rather
+        // than the display-only 166 prefcore numerator, so Zen 3 APU / Zen 4 / Zen 5
+        // cores with HighestPerf > 166 (e.g. 196..255) are never artificially capped.
+        uint32_t coreHi = (core < AMDZEN_MAX_CORES && info->cppcRank[core] >= nominal)
+            ? info->cppcRank[core] : defaultHighest;
+        r.caps[c] = {coreHi, nominal, lnl, lowest, info->baseFreqMHz, 0};
         r.bootBoostDisabled[c] = cpu.bootBoostDisabled(c);
     }
 
@@ -660,7 +666,7 @@ bool AMDZenPM::nativeStepCppcMsr() {
 
     NativeDiagnostics &d = nativeDiag;
     d.cpuCount = ncpu;
-    d.caps = sharedCap;
+    d.caps = r.caps[0];
     memcpy(d.requests, r.applied, sizeof(d.requests));
     d.acPower = r.effectiveSystem.powerSource;
     d.thermal = r.effectiveSystem.thermal;
@@ -677,6 +683,6 @@ bool AMDZenPM::nativeStepCppcMsr() {
         }
     }
     d.stage = kActive;
-    nativeIntervalMs = (r.quietTicks >= 10 && d.rtActive == 0) ? 200u : 50u;
+    nativeIntervalMs = (r.quietTicks >= 10 && d.rtActive == 0) ? 100u : 50u;
     return true;
 }

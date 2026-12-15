@@ -1,5 +1,5 @@
-# AMDZenPM.kext + AMDZenSMC.kext — plain-clang kext build (no Xcode project).
-# Flags are the ones proven in build-probe/Makefile (Xcode 26.5 KernelExtension.xcspec).
+# AMDZenPM.kext + AMDZenSMC.kext + AMDZenHV.kext — plain-clang kext build (no Xcode project).
+# Flags mirror Xcode 26.5 KernelExtension.xcspec.
 #
 #   make          -> build/AMDZenPM.kext, build/AMDZenSMC.kext (ad-hoc signed)
 #   make check    -> offline link check of both kexts (tools/linkcheck.sh), plus a
@@ -20,7 +20,7 @@ BUILD    := $(ROOT)/build
 
 NAME     := AMDZenPM
 BUNDLEID := com.dinovn.AMDZenPM
-VERSION  := 0.0.4
+VERSION  := 0.0.5
 SRCDIR   := $(ROOT)/AMDZenPM/src
 PLIST    := $(ROOT)/AMDZenPM/Info.plist
 KEXT     := $(BUILD)/$(NAME).kext
@@ -46,7 +46,7 @@ OBJS     := $(patsubst $(SRCDIR)/%.cpp,$(OBJDIR)/%.o,$(SRCS)) $(OBJDIR)/kmod_inf
 # load time; the SDK headers are vendored in third_party/ (BSD-3, see its README).
 SMC_NAME     := AMDZenSMC
 SMC_BUNDLEID := com.dinovn.AMDZenSMC
-SMC_VERSION  := 0.0.4
+SMC_VERSION  := 0.0.5
 SMC_SRCDIR   := $(ROOT)/AMDZenSMC/src
 SMC_PLIST    := $(ROOT)/AMDZenSMC/Info.plist
 SMC_KEXT     := $(BUILD)/$(SMC_NAME).kext
@@ -66,7 +66,7 @@ SMC_REPOS    := $(ROOT)/deps/VirtualSMC/VirtualSMC-1.3.9-RELEASE/Kexts \
 # ---- AMDZenHV.kext (native AMD-V / SVM backend for macOS Hypervisor.framework).
 HV_NAME      := AMDZenHV
 HV_BUNDLEID  := com.dinovn.AMDZenHV
-HV_VERSION   := 0.0.4
+HV_VERSION   := 0.0.5
 HV_SRCDIR    := $(ROOT)/AMDZenHV/src
 HV_PLIST     := $(ROOT)/AMDZenHV/Info.plist
 HV_KEXT      := $(BUILD)/$(HV_NAME).kext

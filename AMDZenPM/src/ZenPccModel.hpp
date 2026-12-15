@@ -1,5 +1,5 @@
-// Freestanding CPPC/PCC model. Parsers are ported from cppc-lab/Descriptors.cpp;
-// command ordering follows Linux cppc_acpi.c send_pcc_cmd and mailbox/pcc.c.
+// Freestanding CPPC/PCC model. Command ordering follows Linux cppc_acpi.c
+// send_pcc_cmd and mailbox/pcc.c.
 #ifndef ZEN_PCC_MODEL_HPP
 #define ZEN_PCC_MODEL_HPP
 #include <stddef.h>

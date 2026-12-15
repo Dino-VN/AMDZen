@@ -31,7 +31,12 @@ void observe(CpuHistory &h, const CpuSnapshot &s, uint64_t now) {
     }
     if (s.busyObserved) {
         const uint16_t raw = s.busyPermille > 1000 ? 1000u : s.busyPermille;
-        h.busyEwma = h.hasBusy ? static_cast<uint16_t>((uint32_t(h.busyEwma) + raw) / 2u) : raw;
+        // Fast-attack, smooth-decay EWMA: take rises immediately so multi-core and
+        // single-core bursts never wait multiple ticks to unlock boost, while decays
+        // still smooth out brief dips to avoid PCC chatter.
+        h.busyEwma = (!h.hasBusy || raw >= h.busyEwma)
+            ? raw
+            : static_cast<uint16_t>((uint32_t(h.busyEwma) + raw) / 2u);
         h.hasBusy = true;
     } else {
         h.busyEwma = 0;
@@ -55,14 +60,18 @@ uint32_t safetyMaxPerf(const SystemSignals &sys, const zencppc::Caps &c) {
     return clampU(minU(maxP, thermalMax), c.lowest, c.highest);
 }
 uint32_t demandMaxPerf(const CpuSnapshot &cpu, bool isRt, bool isBg,
-                       const zencppc::Caps &c, const Tunables &t) {
+                       const SystemSignals &sys, const zencppc::Caps &c, const Tunables &t) {
     // Only cap maxPerf when enabled (e.g. cppc-pcc where Vermeer SMU ignores EPP),
     // idle-derived busy accounting is live, and the user did not force baseEpp=0.
     if (!t.scaleMaxPerfWithBusy || !cpu.busyObserved || epp(t.baseEpp) == 0)
         return c.highest;
     const uint32_t busy = cpu.busyPermille;
-    if (isRt) return busy >= 100 ? c.highest : c.lowestNonlinear;
-    if (isBg) return busy >= 300 ? c.nominal : c.lowestNonlinear;
+    if (isRt) return busy >= 50 ? c.highest : c.nominal;
+    if (isBg) {
+        if (busy >= 600 && sys.powerSource != kPowerInternal && sys.lowPowerMode != kOn)
+            return c.highest;
+        return busy >= 200 ? c.nominal : c.lowestNonlinear;
+    }
     if (busy < t.idleMaxBusyThreshold) return c.lowestNonlinear;
     if (busy < t.boostMaxBusyThreshold) return c.nominal;
     return c.highest;
@@ -70,7 +79,7 @@ uint32_t demandMaxPerf(const CpuSnapshot &cpu, bool isRt, bool isBg,
 } // namespace
 
 Tunables defaultTunables() {
-    return {128, 32, 192, 224, 160, 80, 100, 100, 100, 50, 450, 0, 250, 150, 400, false};
+    return {128, 32, 192, 224, 160, 80, 150, 250, 100, 50, 300, 0, 250, 80, 200, false};
 }
 
 namespace {
@@ -156,11 +165,11 @@ Tunables tunablesForProfile(CpuProfile profile) {
             t.lowPowerEpp = 240;
             t.batteryEpp = 192;
             t.realtimeMinPct = 70;
-            t.busyBoostThreshold = 500;
+            t.busyBoostThreshold = 450;
             t.busyBoostEpp = 16;
             t.rtFloorBusyThreshold = 300;
-            t.idleMaxBusyThreshold = 200;
-            t.boostMaxBusyThreshold = 450;
+            t.idleMaxBusyThreshold = 150;
+            t.boostMaxBusyThreshold = 350;
             break;
         case kProfileMobilePerf:
             t.baseEpp = 112;
@@ -169,11 +178,11 @@ Tunables tunablesForProfile(CpuProfile profile) {
             t.lowPowerEpp = 224;
             t.batteryEpp = 176;
             t.realtimeMinPct = 80;
-            t.busyBoostThreshold = 450;
+            t.busyBoostThreshold = 300;
             t.busyBoostEpp = 0;
             t.rtFloorBusyThreshold = 250;
-            t.idleMaxBusyThreshold = 150;
-            t.boostMaxBusyThreshold = 400;
+            t.idleMaxBusyThreshold = 80;
+            t.boostMaxBusyThreshold = 200;
             break;
         case kProfileWorkstation:
             t.baseEpp = 112;
@@ -182,11 +191,11 @@ Tunables tunablesForProfile(CpuProfile profile) {
             t.lowPowerEpp = 224;
             t.batteryEpp = 160;
             t.realtimeMinPct = 80;
-            t.busyBoostThreshold = 500;
+            t.busyBoostThreshold = 350;
             t.busyBoostEpp = 0;
             t.rtFloorBusyThreshold = 250;
-            t.idleMaxBusyThreshold = 150;
-            t.boostMaxBusyThreshold = 450;
+            t.idleMaxBusyThreshold = 80;
+            t.boostMaxBusyThreshold = 250;
             break;
         case kProfileDesktop:
         case kProfileAuto:
@@ -198,12 +207,12 @@ Tunables tunablesForProfile(CpuProfile profile) {
 
 uint32_t recommendedIdleThresholdUs(CpuProfile profile) {
     switch (profile) {
-        case kProfileMobileEco:   return 35;
-        case kProfileWorkstation: return 75;
-        case kProfileMobilePerf:
+        case kProfileMobileEco:   return 40;
+        case kProfileMobilePerf:  return 75;
+        case kProfileWorkstation: return 125;
         case kProfileDesktop:
         case kProfileAuto:
-        default:                  return 50;
+        default:                  return 100;
     }
 }
 
@@ -252,11 +261,15 @@ ThermalLevel decodeThermalWarning(uint32_t raw) {
 ThermalLevel thermalFromTdie(int32_t tdie_mC, uint32_t tjMax_mC, ThermalLevel prev) {
     if (tjMax_mC < 50000 || tjMax_mC > 150000 || tdie_mC <= 0) return kThermalUnknown;
     const int32_t tj = static_cast<int32_t>(tjMax_mC);
+    // AMD Precision Boost 2 regulates clocks in hardware at 1 ms resolution right up to
+    // TjMax (90 C on Vermeer 105W, 95 C on Zen 4/5 and mobile APUs). Software capping
+    // below TjMax fights PB2 and slashes multi-core boost; act only as an emergency
+    // ceiling when Tdie actually exceeds TjMax.
     constexpr int32_t kHyst = 3000;          // 3 C hysteresis to prevent clock oscillation
-    const int32_t thEmerg = tj + 5000;
-    const int32_t thCrit  = tj;
-    const int32_t thHeavy = tj - 3000;
-    const int32_t thMod   = tj - 6000;
+    const int32_t thEmerg = tj + 10000;
+    const int32_t thCrit  = tj + 8000;
+    const int32_t thHeavy = tj + 5000;
+    const int32_t thMod   = tj + 2000;
 
     if (tdie_mC >= thEmerg) return kThermalEmergency;
     if (prev == kThermalEmergency && tdie_mC >= thEmerg - kHyst) return kThermalEmergency;
@@ -307,8 +320,12 @@ zencppc::Request decide(const CpuSnapshot &cpu, bool recentRT, bool recentForegr
     zencppc::Request r {c.lowest, c.highest, 0, epp(t.baseEpp)};
     if (sys.powerSource == kPowerInternal) r.epp = maxU(r.epp, epp(t.batteryEpp));
     const bool isRt = recentRT || (cpu.observed && cpu.urgency == kUrgencyRealtime);
+    // kUrgencyIdle with substantial window busyness means the CPU ran active work and
+    // happened to be idle at the snapshot instant; do not misclassify it as background.
+    const bool idleWithWork = cpu.urgency == kUrgencyIdle && cpu.busyObserved &&
+                              cpu.busyPermille >= t.idleMaxBusyThreshold;
     const bool isBg = cpu.observed && !recentForeground &&
-                      (cpu.urgency == kUrgencyBackground || cpu.urgency == kUrgencyIdle);
+                      (cpu.urgency == kUrgencyBackground || (cpu.urgency == kUrgencyIdle && !idleWithWork));
     const bool heavyLoad = cpu.observed && cpu.busyObserved && !isBg &&
                            cpu.busyPermille >= t.busyBoostThreshold;
     if (isRt) {
@@ -337,7 +354,7 @@ zencppc::Request decide(const CpuSnapshot &cpu, bool recentRT, bool recentForegr
     if (sys.lowPowerMode == kOn) {
         r.epp = maxU(r.epp, epp(t.lowPowerEpp));
     }
-    const uint32_t demandMax = maxU(demandMaxPerf(cpu, isRt, isBg, c, t), r.minPerf);
+    const uint32_t demandMax = maxU(demandMaxPerf(cpu, isRt, isBg, sys, c, t), r.minPerf);
     const uint32_t safeMax = safetyMaxPerf(sys, c);
     r.maxPerf = clampU(minU(demandMax, safeMax), c.lowest, c.highest);
     r.minPerf = clampU(r.minPerf, c.lowest, r.maxPerf);
@@ -387,21 +404,38 @@ bool tick(PolicyState &state, const Topology &top, const CpuSnapshot *cpus,
         const CpuHistory &ah = state.cpu[a];
         CpuSnapshot sa = cpus[a];
         if (ah.hasBusy) sa.busyPermille = ah.busyEwma;
+        const bool aRecentRt = held(ah.hasRt, ah.lastRtMs, now, tun.rtHoldMs);
+        const bool aRecentFg = held(ah.hasForeground, ah.lastForegroundMs, now, tun.foregroundHoldMs);
         uint32_t domainSafety = safetyMaxPerf(sys, caps[a]);
-        zencppc::Request next = decide(sa, held(ah.hasRt, ah.lastRtMs, now, tun.rtHoldMs),
-            held(ah.hasForeground, ah.lastForegroundMs, now, tun.foregroundHoldMs), sys, caps[a], tun);
-        uint32_t domainDemandMax = next.maxPerf;
+        zencppc::Request next {};
+        uint32_t domainDemandMax = 0;
         if (b != kMaxCpus) {
             const CpuHistory &bh = state.cpu[b];
             CpuSnapshot sb = cpus[b];
             if (bh.hasBusy) sb.busyPermille = bh.busyEwma;
-            const zencppc::Request br = decide(sb, held(bh.hasRt, bh.lastRtMs, now, tun.rtHoldMs),
-                held(bh.hasForeground, bh.lastForegroundMs, now, tun.foregroundHoldMs), sys, caps[b], tun);
+            const bool bRecentRt = held(bh.hasRt, bh.lastRtMs, now, tun.rtHoldMs);
+            const bool bRecentFg = held(bh.hasForeground, bh.lastForegroundMs, now, tun.foregroundHoldMs);
+            // Combine SMT sibling busyness on non-background threads so two moderately
+            // loaded threads sharing a physical core properly unlock full boost.
+            const bool aPureBg = sa.observed && !aRecentFg && sa.urgency == kUrgencyBackground;
+            const bool bPureBg = sb.observed && !bRecentFg && sb.urgency == kUrgencyBackground;
+            if (ah.hasBusy && bh.hasBusy && !aPureBg && !bPureBg) {
+                const uint16_t combined = static_cast<uint16_t>(
+                    minU(1000u, uint32_t(ah.busyEwma) + uint32_t(bh.busyEwma)));
+                sa.busyPermille = combined;
+                sb.busyPermille = combined;
+            }
+            next = decide(sa, aRecentRt, aRecentFg, sys, caps[a], tun);
+            domainDemandMax = next.maxPerf;
+            const zencppc::Request br = decide(sb, bRecentRt, bRecentFg, sys, caps[b], tun);
             lo = maxU(lo, caps[b].lowest); hi = minU(hi, caps[b].highest);
             domainSafety = minU(domainSafety, safetyMaxPerf(sys, caps[b]));
             next.minPerf = maxU(next.minPerf, br.minPerf);
             domainDemandMax = maxU(domainDemandMax, br.maxPerf);
             next.epp = minU(next.epp, br.epp);
+        } else {
+            next = decide(sa, aRecentRt, aRecentFg, sys, caps[a], tun);
+            domainDemandMax = next.maxPerf;
         }
         // Intersect safety ceilings without raising either sibling's maximum;
         // combine sibling demand ceilings via max so an idle SMT sibling never

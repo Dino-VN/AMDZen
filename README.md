@@ -86,7 +86,7 @@ What the installer does for you:
 
 Useful flags (when running `./install.sh` or `curl ... | bash -s -- <flags>`):
 `--dry-run` previews changes without writing, `--force` reinstalls the same version,
-`--version v0.0.4` fetches a specific release, `--efi /Volumes/EFI` skips EFI selection,
+`--version v0.0.5` fetches a specific release, `--efi /Volumes/EFI` skips EFI selection,
 `--status` prints live kext and hypervisor status.
 
 ### Manual install
@@ -166,7 +166,7 @@ Settings for `AMDZenPM` are applied in order of priority: boot-arg, then keys in
 | `amdzen.pstatewrite=1` | Allow editing P-state definitions (FID/DID/VID) via user client |
 | `amdzen.idle=auto\|0\|1\|2\|3` | CC6 idle hook: `auto` (default), `0` off, `1` HLT, `2` MWAIT C1, `3` CC6 + MWAIT C1 |
 
-`auto` selects `schedutil` on legacy P-states and `active` on CPPC. On CPUs without CPPC MSRs (including Ryzen 7 5700X), **CPPC over ACPI PCC is on by default** when discovery and capability checks pass. Both `cppc-pcc` and `cppc-msr` run the same adaptive native policy (50 ms active, 200 ms quiet) guided by scheduler urgency, per-CPU idle-derived busy load, AC/battery power, real CPU `Tdie` thermal headroom, and Low Power Mode.
+`auto` selects `schedutil` on legacy P-states and `active` on CPPC. On CPUs without CPPC MSRs (including Ryzen 7 5700X), **CPPC over ACPI PCC is on by default** when discovery and capability checks pass. Both `cppc-pcc` and `cppc-msr` run the same adaptive native policy (50 ms active, 100 ms quiet) guided by scheduler urgency, per-CPU idle-derived busy load (with SMT sibling aggregation), AC/battery power, real CPU `Tdie` thermal safety cap, and Low Power Mode.
 
 ### Governor sampling
 
@@ -212,7 +212,7 @@ For tools, `AMDZenPMUserClient` exposes `AMDZenInfo` and `AMDZenSample` (see [`A
 Without a power-management kext, macOS idles AMD CPUs with `sti; hlt` (shallow CC1). `AMDZenPM` installs a custom idle routine via `pmKextRegister` so idle cores enter power-gated **CC6**:
 
 - Reads `CStateAddr + k` (from MSR `C001_0073` and ACPI `_CST` / `C001_0296`) with interrupts masked, like Linux `acpi_idle`.
-- Enters CC6 when a core's predicted idle length >= `kern.amdzen.idle_threshold_us` (default `50 µs`; benchmark with `sudo sh tools/idlebench.sh`), otherwise uses MWAIT C1 or HLT.
+- Enters CC6 when a core's predicted idle length >= `kern.amdzen.idle_threshold_us` (default `100 µs` on desktop; benchmark with `sudo sh tools/idlebench.sh`), otherwise uses MWAIT C1 or HLT.
 - Installed only on Darwin 20–25, bare metal (not under a hypervisor), with ARAT + invariant TSC, no `-amdzenro`, and no conflicting PM kext.
 - Cannot be unloaded once installed. If a machine hangs at boot or wake, disable with `amdzen.idle=0`.
 

@@ -25,15 +25,22 @@ IOService *findService(const char *className) {
     matching->release();
     return found;
 }
-void discover(SignalState &s) {
+void discover(SignalState &s, uint64_t now) {
     if (!s.root) {
         s.root = IOService::getPMRootDomain();
         if (s.root) s.root->retain();
     }
     if (s.platform && s.platform->isInactive()) { s.platform->release(); s.platform = nullptr; }
     if (s.powerSource && s.powerSource->isInactive()) { s.powerSource->release(); s.powerSource = nullptr; }
-    if (!s.platform) s.platform = findService("X86PlatformPlugin");
-    if (!s.powerSource) s.powerSource = findService("IOPMPowerSource");
+    // Avoid walking the full IORegistry every 250 ms on desktops that have no
+    // IOPMPowerSource (battery) or X86PlatformPlugin; retry missing services every 10 s.
+    if ((!s.platform || !s.powerSource) &&
+        (!s.discoveredOnce || now < s.lastDiscoverMs || now - s.lastDiscoverMs >= 10000)) {
+        if (!s.platform) s.platform = findService("X86PlatformPlugin");
+        if (!s.powerSource) s.powerSource = findService("IOPMPowerSource");
+        s.lastDiscoverMs = now;
+        s.discoveredOnce = true;
+    }
 }
 bool boolProperty(IOService *service, const char *key, bool &value) {
     if (!service) return false;
@@ -44,23 +51,20 @@ bool boolProperty(IOService *service, const char *key, bool &value) {
     if (property) property->release();
     return known;
 }
-void poll(SignalState &s) {
-    discover(s);
+void poll(SignalState &s, uint64_t now) {
+    discover(s, now);
     SystemSignals next = unknownSystem();
     // Probe IOPMrootDomain for Low Power Mode (published on macOS 12+ laptops/Macs
     // when supported). Absence or unexpected type safely leaves lowPowerMode unknown.
     if (s.root) {
-        bool lpm = false;
-        if (boolProperty(s.root, "LowPowerMode", lpm)) {
-            next.lowPowerMode = lpm ? kOn : kOff;
-        } else {
-            OSObject *lpObj = s.root->copyProperty("LowPowerMode");
-            if (OSNumber *lpNum = OSDynamicCast(OSNumber, lpObj)) {
-                const uint64_t lv = lpNum->unsigned64BitValue();
-                if (lv <= 1) next.lowPowerMode = lv ? kOn : kOff;
-            }
-            if (lpObj) lpObj->release();
+        OSObject *lpObj = s.root->copyProperty("LowPowerMode");
+        if (OSBoolean *lpBool = OSDynamicCast(OSBoolean, lpObj)) {
+            next.lowPowerMode = lpBool->isTrue() ? kOn : kOff;
+        } else if (OSNumber *lpNum = OSDynamicCast(OSNumber, lpObj)) {
+            const uint64_t lv = lpNum->unsigned64BitValue();
+            if (lv <= 1) next.lowPowerMode = lv ? kOn : kOff;
         }
+        if (lpObj) lpObj->release();
         OSObject *property = s.root->copyProperty(kIOPMRootDomainPowerStatusKey);
         OSDictionary *status = OSDynamicCast(OSDictionary, property);
         OSNumber *warning = status ? OSDynamicCast(OSNumber, status->getObject(kIOPMThermalLevelWarningKey)) : nullptr;
@@ -96,13 +100,16 @@ void initSignals(SignalState &s) {
     if (s.initialized) return;
     s.system = unknownSystem();
     s.polled = false;
+    s.discoveredOnce = false;
+    s.lastDiscoverMs = 0;
     s.initialized = true;
 }
 void stopSignals(SignalState &s) {
     if (s.root) { s.root->release(); s.root = nullptr; }
     if (s.platform) { s.platform->release(); s.platform = nullptr; }
     if (s.powerSource) { s.powerSource->release(); s.powerSource = nullptr; }
-    s.initialized = s.polled = false;
+    s.initialized = s.polled = s.discoveredOnce = false;
+    s.lastDiscoverMs = 0;
     s.system = unknownSystem();
 }
 void snapshotCpus(CpuSnapshot *out, uint32_t ncpu) {
@@ -115,14 +122,8 @@ void snapshotCpus(CpuSnapshot *out, uint32_t ncpu) {
 void snapshotSignals(SignalState &s, uint64_t now, uint32_t ncpu) {
     if (!s.initialized) initSignals(s);
     if (!s.polled || now < s.lastPollMs || now - s.lastPollMs >= 250) {
-        poll(s); s.lastPollMs = now; s.polled = true;
+        poll(s, now); s.lastPollMs = now; s.polled = true;
     }
     snapshotCpus(s.cpus, ncpu);
-}
-bool tickSignals(SignalState &s, PolicyState &p, const Topology &top,
-                 const zencppc::Caps *caps, const Tunables &tun,
-                 uint64_t now, TickResult &out) {
-    snapshotSignals(s, now, top.cpuCount);
-    return tick(p, top, s.cpus, s.system, caps, tun, now, out);
 }
 } // namespace zennative

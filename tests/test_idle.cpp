@@ -565,6 +565,14 @@ TEST(preferred_core_ordering)
     shallow[14] = false;
     // Thread already on gold Core 7 (196) does not migrate to equal-rank Core 6 (196).
     CHECK_EQ(choosePreferredCpu(tbl, 16, 0, 15, 14, isIdle, isShallow), 14);
+    // Multi-core SMT avoidance: if preferredCpu's SMT sibling (CPU 12) is busy, steer
+    // away from CPU 13 (even though Core 6 is top-ranked!) onto an idle physical core (CPU 14).
+    idle[12] = false;
+    CHECK_EQ(choosePreferredCpu(tbl, 16, 0, 15, 13, isIdle, isShallow), 14);
+    // Even if both gold cores' primaries (12, 14) are busy, steer off SMT sibling 13 onto idle Core 0 (CPU 0).
+    idle[14] = false;
+    CHECK_EQ(choosePreferredCpu(tbl, 16, 0, 15, 13, isIdle, isShallow), 0);
+    idle[12] = true; idle[14] = true;
     // Respects [startCpu, endCpu] subset.
     CHECK_EQ(choosePreferredCpu(tbl, 16, 0, 11, -1, isIdle, isShallow), 0);
 

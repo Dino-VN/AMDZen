@@ -16,7 +16,8 @@ struct SignalState {
     SystemSignals system;
     CpuSnapshot cpus[kMaxCpus];       // scratch storage avoids a large kernel stack
     uint64_t lastPollMs;
-    bool initialized, polled;
+    uint64_t lastDiscoverMs;
+    bool initialized, polled, discoveredOnce;
 };
 
 // Zero-initialize state before its first use. All these functions require
@@ -34,10 +35,5 @@ void snapshotCpus(CpuSnapshot *out, uint32_t ncpu);
 // Registry polling is limited to once per 250 ms, including late service
 // discovery; CPU snapshots are taken on every call. No setting is changed.
 void snapshotSignals(SignalState &state, uint64_t nowMs, uint32_t ncpu);
-// Integrator calls every 25..50 ms from ONE thread call (50 ms recommended).
-// Returns policy changes only; caller coalesces requests into PCC batches.
-bool tickSignals(SignalState &signals, PolicyState &policy, const Topology &topology,
-                 const zencppc::Caps *caps, const Tunables &tunables,
-                 uint64_t nowMs, TickResult &result);
 } // namespace zennative
 #endif

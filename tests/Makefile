@@ -45,7 +45,7 @@ test: $(BUILD)/test_model $(BUILD)/test_idle $(BUILD)/test_idle_sampling $(BUILD
 	$(BUILD)/test_native_policy
 	$(BUILD)/test_native_integration
 
-# Kernel-flag compile of the model (same flags as build-probe/Makefile).
+# Kernel-flag compile of the model (same flags as root Makefile).
 SDK      ?= $(shell xcrun --sdk macosx --show-sdk-path)
 KCXX     := $(shell xcrun --sdk macosx -f clang++)
 KFW      := $(SDK)/System/Library/Frameworks/Kernel.framework

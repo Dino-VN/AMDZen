@@ -293,7 +293,7 @@ uint64_t machineIdle(uint64_t maxIdleDuration) {
     const uint64_t t0 = accountingTsc();
     idleFinishEnter(st->accounting, enterSeq, t0);   // stable even while asleep
     bool wantDeep = mode == kIdleCc6 && idlePredictDeep(ewma, thr);
-    if (mode == kIdleCc6 && gCallbacks.cb.GetMyLCPU) {
+    if (wantDeep && gCallbacks.cb.GetMyLCPU) {
         XnuLcpu *lcpu = gCallbacks.cb.GetMyLCPU();
         if (lcpu) {
             const uint64_t nowNs = idleNowNs();
@@ -306,8 +306,7 @@ uint64_t machineIdle(uint64_t maxIdleDuration) {
                     deadline = __atomic_load_n(&lcpu->rtcDeadline, __ATOMIC_RELAXED);
                 }
             }
-            if (wantDeep &&
-                !idleTimerAllowsDeep(nowNs, deadline, __atomic_load_n(&gThresholdNs, __ATOMIC_RELAXED))) {
+            if (!idleTimerAllowsDeep(nowNs, deadline, __atomic_load_n(&gThresholdNs, __ATOMIC_RELAXED))) {
                 wantDeep = false;
             }
         }
@@ -340,8 +339,17 @@ uint64_t machineIdle(uint64_t maxIdleDuration) {
         }
     } else if (mode >= kIdleMwait && __atomic_load_n(&gMwait, __ATOMIC_RELAXED)) {
         const uint64_t pollMax = __atomic_load_n(&gPollEwmaMax, __ATOMIC_RELAXED);
-        const uint64_t poll = (pollMax && ewma < pollMax)
+        uint64_t poll = (pollMax && ewma < pollMax)
             ? __atomic_load_n(&gPollTicks, __ATOMIC_RELAXED) : 0ull;
+        // Skip pre-MWAIT spinning when our SMT sibling is actively running so we
+        // immediately yield 100% of the physical core pipeline and PPT budget to it.
+        if (poll && __atomic_load_n(&gPrefReady, __ATOMIC_ACQUIRE)) {
+            const uint16_t sib = gPref.siblingOfCpu[c];
+            if (sib < AMDZEN_MAX_CPUS &&
+                !__atomic_load_n(&gCpu[sib].accounting.inIdle, __ATOMIC_RELAXED)) {
+                poll = 0;
+            }
+        }
         mwaitIdle(&gMonitor[c], poll, gCallbacks.cb.InterruptPending);
     } else {
         haltIdle();

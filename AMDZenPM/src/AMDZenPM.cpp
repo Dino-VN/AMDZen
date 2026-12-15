@@ -24,7 +24,7 @@
 #include <kern/task.h>
 #include <string.h>
 
-#define AMDZEN_KEXT_VERSION "0.0.2"
+#define AMDZEN_KEXT_VERSION "0.0.5"
 #define LOG(fmt, ...) IOLog("AMDZenPM: " fmt "\n", ##__VA_ARGS__)
 
 OSDefineMetaClassAndStructors(AMDZenPM, IOService)
@@ -150,25 +150,29 @@ uint32_t enabledAtOrFaster(const AMDZenInfo *in, uint32_t idx) {
 struct CppcPolicy { uint32_t minPerf, maxPerf, desPerf, epp; };
 
 // biosMin = boot CPPC_REQ[15:8] ("Requested CPU Min Frequency" from firmware), 0 = none.
+// highestOverride: per-core hardware CAP1.HighestPerf (0 = fall back to info->cppcHighest).
 CppcPolicy cppcPolicy(const AMDZenInfo *in, uint32_t gov, bool boostOn, uint32_t limMin,
-                      uint32_t limMax, uint32_t cfgEpp, uint32_t userPerf, uint32_t biosMin) {
+                      uint32_t limMax, uint32_t cfgEpp, uint32_t userPerf, uint32_t biosMin,
+                      uint32_t highestOverride = 0) {
     uint32_t lowest  = in->cppcLowest;
     uint32_t nominal = maxU(in->cppcNominal, lowest);
-    // Effective highest (166 on prefcore parts, linux-pstate.md §3.4) is also what
-    // amd-pstate writes as max_perf; the raw CAP1 value is only a per-core ranking.
-    uint32_t highest = in->cppcEffectiveHighest ? in->cppcEffectiveHighest : in->cppcHighest;
+    // Write the core's true hardware CAP1.HighestPerf to CPPC_REQ.MaxPerf rather than
+    // the display-only 166 prefcore numerator, so Zen 3 APU / Zen 4 / Zen 5 parts with
+    // HighestPerf > 166 (e.g. 196..255) never get their boost clipped.
+    uint32_t highest = highestOverride ? highestOverride
+                                       : (in->cppcHighest ? in->cppcHighest : in->cppcEffectiveHighest);
     highest = maxU(highest, nominal);
     uint32_t lnl = in->cppcLowestNonlinear;
     if (lnl < lowest || lnl > nominal) lnl = lowest;
     uint32_t cap = boostOn ? highest : nominal;
 
     // amd-pstate: default min = bios_min_perf ?: lowest_nonlinear; PERFORMANCE min =
-    // bios_min_perf ?: nominal (never highest, to avoid throttling power-limited parts).
+    // max(bios_min_perf, nominal) (never highest, to avoid throttling power-limited parts).
     const uint32_t defMin = biosMin ? clampU(biosMin, lowest, cap) : lnl;
     CppcPolicy p { defMin, cap, 0, 0 };
     switch (gov) {
     case kAMDZenGovPerformance:            // EPP 0
-        p.minPerf = biosMin ? clampU(biosMin, lowest, cap) : nominal;
+        p.minPerf = maxU(defMin, nominal);
         break;
     case kAMDZenGovPowersave:
         p.minPerf = lowest;
@@ -862,10 +866,15 @@ void AMDZenPM::applyPolicy(bool force) {
         gControlTouched = true;
     }
     bool boostOn = boostMode >= 0 ? boostMode == 1 : !(cpu.hwcrInitial() & HWCR_CPB_DIS);
-    CppcPolicy p = cppcPolicy(info, governor, boostOn, limitFast, limitSlow, epp, userValue,
-                              (uint32_t)((cpu.cppcReqInitial(0) >> 8) & 0xFF));
-    for (uint32_t c = 0; c < ncpu; c++)
+    const uint32_t biosMin = (uint32_t)((cpu.cppcReqInitial(0) >> 8) & 0xFF);
+    for (uint32_t c = 0; c < ncpu; c++) {
+        const uint16_t core = tp.coreOfCpu[c];
+        const uint32_t coreHi = (core < AMDZEN_MAX_CORES && info->cppcRank[core] >= info->cppcNominal)
+            ? info->cppcRank[core] : 0;
+        CppcPolicy p = cppcPolicy(info, governor, boostOn, limitFast, limitSlow, epp, userValue,
+                                  biosMin, coreHi);
         cppcReq[c] = zen::encodeCppcReq(cpu.cppcReqInitial(c), p.maxPerf, p.minPerf, p.desPerf, p.epp);
+    }
     cpu.run(zen::kOpWriteCppcReq, nullptr, nullptr, cppcReq);
     gControlTouched = true;
 }
@@ -1046,8 +1055,8 @@ bool AMDZenPM::governorTick() {
     }
     if (!refMHz) return false;
 
-    // Per-core aggregation: the core runs at the fastest request of its threads, so
-    // the domain load is the max over SMT siblings.
+    // Per-core aggregation: combine SMT sibling busyness (clamped to 1000) so two
+    // moderately busy threads sharing a core trigger fast-up cleanly; keep max util.
     uint16_t coreUtil[AMDZEN_MAX_CORES];
     uint16_t coreBusy[AMDZEN_MAX_CORES];
     memset(coreUtil, 0, sizeof(coreUtil));
@@ -1058,7 +1067,7 @@ bool AMDZenPM::governorTick() {
         if (!zen::governorPerfWindowValid(rawPrev[c].perf, rawCur[c].perf)) return false;
         zen::PerfDerived d = zen::derivePerf(rawPrev[c].perf, rawCur[c].perf, tscHz, refMHz, irperf);
         if (d.util1024 > coreUtil[core]) coreUtil[core] = (uint16_t)minU(d.util1024, 1024);
-        if (d.busyPermille > coreBusy[core]) coreBusy[core] = (uint16_t)minU(d.busyPermille, 1000);
+        coreBusy[core] = (uint16_t)minU((uint32_t)coreBusy[core] + minU(d.busyPermille, 1000), 1000);
     }
 
     if (backend == kAMDZenBackendLegacy) {
@@ -1132,8 +1141,8 @@ zen::IdleSampleStatus AMDZenPM::governorTickIdle() {
         if (w.status < status) status = w.status;
         uint32_t core = tp.coreOfCpu[c];
         if (core >= ncores) { status = zen::kIdleSampleInvalid; continue; }
-        if (w.status == zen::kIdleSampleReady && w.busyPermille > coreBusy[core])
-            coreBusy[core] = (uint16_t)w.busyPermille;
+        if (w.status == zen::kIdleSampleReady)
+            coreBusy[core] = (uint16_t)minU((uint32_t)coreBusy[core] + minU(w.busyPermille, 1000), 1000);
     }
     if (status != zen::kIdleSampleReady) return status;
     const uint32_t refMHz = info->baseFreqMHz ? info->baseFreqMHz : info->pstates[0].freqMHz;

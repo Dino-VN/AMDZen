@@ -294,36 +294,36 @@ static void realtime_burst_hold_and_relaxation() {
     recordUrgency(p,kUrgencyNormal); recordUrgency(p,kUrgencyBackground);
     f.cpus[0] = readCpuSnapshot(p); f.run(20); EQ(f.out.changedCount,0u);
     f.run(50); EQ(f.out.changedCount,1u); EQ(f.out.requests[0].epp,32u);
-    f.run(109); EQ(f.out.requests[0].epp,32u);
-    f.run(120); EQ(f.out.changedCount,0u); EQ(f.out.requests[0].epp,32u); // both RT (110) and FG (120) expired
-    f.run(219); EQ(f.out.changedCount,0u);
-    f.run(220); EQ(f.out.changedCount,1u); EQ(f.out.requests[0].epp,192u);
+    f.run(159); EQ(f.out.requests[0].epp,32u); // RT held until 10 + 150 = 160
+    f.run(270); EQ(f.out.changedCount,0u); EQ(f.out.requests[0].epp,32u); // FG held until 20 + 250 = 270; relaxation starts at 270
+    f.run(369); EQ(f.out.changedCount,0u);
+    f.run(370); EQ(f.out.changedCount,1u); EQ(f.out.requests[0].epp,192u);
 }
 static void rt_between_ticks_and_wrap() {
     Fixture f(1); f.cpus[0] = sample(kUrgencyBackground);
     f.cpus[0].rtEvents = kEventMask; f.run(0); EQ(f.out.requests[0].epp,192u);
     f.cpus[0].rtEvents = 0; f.run(50);
     EQ(f.out.requests[0].epp,32u); EQ(f.out.requests[0].minPerf,120u);
-    f.run(149); EQ(f.out.requests[0].epp,32u);
-    f.run(150); EQ(f.out.requests[0].epp,32u); // relaxation starts here
-    f.run(250); EQ(f.out.requests[0].epp,192u);
+    f.run(199); EQ(f.out.requests[0].epp,32u);
+    f.run(200); EQ(f.out.requests[0].epp,32u); // relaxation starts here (50 + 150)
+    f.run(300); EQ(f.out.requests[0].epp,192u);
 }
 static void foreground_bursts_prevent_background_only() {
     Fixture f(1); f.cpus[0] = sample(kUrgencyBackground); f.run(0);
     ++f.cpus[0].foregroundEvents; f.run(50);
     EQ(f.out.changedCount,1u); EQ(f.out.requests[0].epp,128u);
-    f.run(149); EQ(f.out.requests[0].epp,128u);
-    f.run(150); EQ(f.out.changedCount,0u);
-    f.run(250); EQ(f.out.requests[0].epp,192u);
+    f.run(299); EQ(f.out.requests[0].epp,128u);
+    f.run(300); EQ(f.out.changedCount,0u); // FG hold expires at 50 + 250
+    f.run(400); EQ(f.out.requests[0].epp,192u);
 }
 static void pending_hysteresis_restarts_on_flap() {
     Fixture f(1); f.run(0); EQ(f.out.requests[0].epp,128u);
-    f.cpus[0] = sample(kUrgencyBackground); f.run(100); // foreground hold expires
-    f.run(199); EQ(f.out.changedCount,0u);
-    f.cpus[0] = sample(kUrgencyNormal); f.run(200);
-    f.cpus[0] = sample(kUrgencyBackground); f.run(300);
-    f.run(399); EQ(f.out.changedCount,0u);
-    f.run(400); EQ(f.out.requests[0].epp,192u); EQ(f.out.changedCount,1u);
+    f.cpus[0] = sample(kUrgencyBackground); f.run(250); // foreground hold expires (0 + 250)
+    f.run(349); EQ(f.out.changedCount,0u);
+    f.cpus[0] = sample(kUrgencyNormal); f.run(350);
+    f.cpus[0] = sample(kUrgencyBackground); f.run(600); // foreground hold expires (350 + 250)
+    f.run(699); EQ(f.out.changedCount,0u);
+    f.run(700); EQ(f.out.requests[0].epp,192u); EQ(f.out.changedCount,1u);
 }
 static void busy_driven_epp_and_fleeting_rt() {
     const auto c = standardCaps(); const auto t = defaultTunables(); auto sys = unknownSystem();
@@ -333,11 +333,17 @@ static void busy_driven_epp_and_fleeting_rt() {
     auto r = decide(fleetingRt, false, false, sys, c, t);
     EQ(r.minPerf, c.lowest); EQ(r.epp, 32u); legal(r, c);
 
-    // Sustained RT workload (busy 40% >= 25%): pins minPerf floor to 80% nominal.
+    // Moderate RT workload (busy 27% in [25%, 30%)): pins minPerf floor to 80% nominal with RT EPP.
+    CpuSnapshot modRt = fleetingRt;
+    modRt.busyPermille = 270;
+    r = decide(modRt, false, false, sys, c, t);
+    EQ(r.minPerf, 120u); EQ(r.epp, 32u); legal(r, c);
+
+    // Heavy RT workload (busy 40% >= 30%): promotes to nominal floor + EPP=0 on AC.
     CpuSnapshot heavyRt = fleetingRt;
     heavyRt.busyPermille = 400;
     r = decide(heavyRt, false, false, sys, c, t);
-    EQ(r.minPerf, 120u); EQ(r.epp, 32u); legal(r, c);
+    EQ(r.minPerf, c.nominal); EQ(r.epp, 0u); legal(r, c);
 
     // Active Normal/Foreground compute (busy 50% >= 45%): auto EPP=0 + nominal floor on AC!
     CpuSnapshot heavyNormal = sample(kUrgencyNormal);
@@ -377,35 +383,45 @@ static void busy_scaled_max_perf_tiers_and_optouts() {
     EQ(decide(idle, false, false, sys, c, t).maxPerf, c.highest);
     t.baseEpp = 128;
 
-    // Normal foreground tiers: <150 -> lowestNonlinear, 150..399 -> nominal, >=400 -> highest.
-    idle.busyPermille = 149;
+    // Normal foreground tiers: <80 -> lowestNonlinear, 80..199 -> nominal, >=200 -> highest.
+    idle.busyPermille = 79;
     auto r = decide(idle, false, false, sys, c, t);
     EQ(r.maxPerf, c.lowestNonlinear); EQ(r.minPerf, c.lowest); legal(r, c);
 
-    CpuSnapshot mid = idle; mid.busyPermille = 150;
+    CpuSnapshot mid = idle; mid.busyPermille = 80;
     r = decide(mid, false, false, sys, c, t);
     EQ(r.maxPerf, c.nominal); legal(r, c);
-    mid.busyPermille = 399;
+    mid.busyPermille = 199;
     EQ(decide(mid, false, false, sys, c, t).maxPerf, c.nominal);
 
-    CpuSnapshot hi = idle; hi.busyPermille = 400;
+    CpuSnapshot hi = idle; hi.busyPermille = 200;
     EQ(decide(hi, false, false, sys, c, t).maxPerf, c.highest);
-    hi.busyPermille = 500;
+    hi.busyPermille = 300;
     r = decide(hi, false, false, sys, c, t);
     EQ(r.maxPerf, c.highest); EQ(r.minPerf, c.nominal); EQ(r.epp, 0u); legal(r, c);
 
-    // Fleeting RT (<10%) stays at lowestNonlinear; real RT (>=10%) unlocks full boost.
-    CpuSnapshot rt = sample(kUrgencyRealtime); rt.busyObserved = true; rt.busyPermille = 50;
+    // Fleeting RT (<5%) stays at nominal (never crippled to lowestNonlinear); >=5% unlocks full boost.
+    CpuSnapshot rt = sample(kUrgencyRealtime); rt.busyObserved = true; rt.busyPermille = 40;
     r = decide(rt, false, false, sys, c, t);
-    EQ(r.maxPerf, c.lowestNonlinear); EQ(r.epp, 32u); legal(r, c);
-    rt.busyPermille = 100;
+    EQ(r.maxPerf, c.nominal); EQ(r.epp, 32u); legal(r, c);
+    rt.busyPermille = 50;
     EQ(decide(rt, false, false, sys, c, t).maxPerf, c.highest);
 
-    // Pure background never unlocks boost above nominal.
-    CpuSnapshot bg = sample(kUrgencyBackground); bg.busyObserved = true; bg.busyPermille = 200;
+    // Idle snapshot with active window load (>=80) is NOT misclassified as background.
+    CpuSnapshot idleBusy = sample(kUrgencyIdle); idleBusy.busyObserved = true; idleBusy.busyPermille = 350;
+    r = decide(idleBusy, false, false, sys, c, t);
+    EQ(r.maxPerf, c.highest); EQ(r.epp, 0u); EQ(r.minPerf, c.nominal);
+
+    // Background tiers: <200 -> lowestNonlinear, 200..599 -> nominal, >=600 on AC -> highest (battery stays nominal).
+    CpuSnapshot bg = sample(kUrgencyBackground); bg.busyObserved = true; bg.busyPermille = 150;
     EQ(decide(bg, false, false, sys, c, t).maxPerf, c.lowestNonlinear);
-    bg.busyPermille = 600;
+    bg.busyPermille = 400;
     EQ(decide(bg, false, false, sys, c, t).maxPerf, c.nominal);
+    bg.busyPermille = 600;
+    EQ(decide(bg, false, false, sys, c, t).maxPerf, c.highest);
+    sys.powerSource = kPowerInternal;
+    EQ(decide(bg, false, false, sys, c, t).maxPerf, c.nominal);
+    sys.powerSource = kPowerUnknown;
 
     // Thermal/LPM safety ceilings always clamp busy-scaled demand.
     sys.thermal = kThermalEmergency;
@@ -425,18 +441,16 @@ static void busy_scaled_smt_ewma_and_asymmetric_relax() {
     EQ(f.out.requests[0].maxPerf, 60u);
     EQ(f.out.requests[1].maxPerf, 60u);
 
-    // Single 50% micro-burst on CPU 0 while CPU 1 stays idle: EWMA = (20+500)/2 = 260 -> nominal,
-    // ramps UP immediately (bypasses 200 ms relaxHoldMs) without slamming minPerf=nominal/epp=0!
-    f.cpus[0].busyPermille = 500;
+    // Moderate 12% micro-burst on CPU 0 while CPU 1 stays 0%: fast-attack EWMA takes 120 immediately -> nominal!
+    f.cpus[0].busyPermille = 120; f.cpus[1].busyPermille = 0;
     f.run(50);
     EQ(f.out.changedCount, 2u);
     EQ(f.out.requests[0].maxPerf, 150u);
     EQ(f.out.requests[0].epp, 128u);
     EQ(f.out.requests[0].minPerf, 20u);
 
-    // Sustained 100% load on CPU 0 while SMT sibling CPU 1 is 0% idle:
-    // EWMA = (260+1000)/2 = 630 -> full boost immediately; idle sibling NEVER throttles CPU 0!
-    f.cpus[0].busyPermille = 1000; f.cpus[1].busyPermille = 0;
+    // Combined SMT sibling load (20% + 20% = 40% >= 30%): unlocks full boost + EPP=0 + nominal floor immediately!
+    f.cpus[0].busyPermille = 200; f.cpus[1].busyPermille = 200;
     f.run(100);
     EQ(f.out.changedCount, 2u);
     EQ(f.out.requests[0].maxPerf, 200u);
@@ -444,17 +458,25 @@ static void busy_scaled_smt_ewma_and_asymmetric_relax() {
     EQ(f.out.requests[0].epp, 0u);
     CHECK(zencppc::sameRequest(f.out.requests[0], f.out.requests[1]));
 
-    // Workload ends: EWMA decays 630 -> 315 -> 157 -> 78 (<150), and step-down waits relaxHoldMs!
+    // Sustained 100% load on CPU 0 while SMT sibling CPU 1 is 0% idle -> stays full boost.
+    f.cpus[0].busyPermille = 1000; f.cpus[1].busyPermille = 0;
+    f.run(150);
+    EQ(f.out.changedCount, 0u);
+    EQ(f.out.requests[0].maxPerf, 200u);
+
+    // Workload ends: EWMA decays 1000 -> 500 -> 250 -> 125 -> 62 (<80), and step-down waits relaxHoldMs!
     f.cpus[0].busyPermille = 0;
-    f.run(150); // EWMA 315 -> wants nominal (150), relaxation timer starts at 150
-    EQ(f.out.changedCount, 0u); EQ(f.out.requests[0].maxPerf, 200u);
-    f.run(200); // EWMA 157 -> still wants nominal (150), elapsed 50 < 200
+    f.run(200); // CPU0 EWMA 500, CPU1 EWMA 50 (sum 550) -> still heavyLoad, unchanged
     EQ(f.out.changedCount, 0u);
-    f.run(250); // EWMA 78 -> now wants lowestNonlinear (60), pending resets to 250
+    f.run(250); // CPU0 250, CPU1 25 (sum 275 -> highest, min=lowest, epp=128) -> pending starts at 250
     EQ(f.out.changedCount, 0u);
-    f.run(400); // elapsed 150 < 200
+    f.run(300); // CPU0 125, CPU1 12 (sum 137 -> nominal) -> pending resets at 300
+    EQ(f.out.changedCount, 0u);
+    f.run(350); // CPU0 62, CPU1 6 (sum 68 < 80 -> lowestNonlinear) -> pending resets at 350
     EQ(f.out.changedCount, 0u); EQ(f.out.requests[0].maxPerf, 200u);
-    f.run(450); // elapsed 200 >= 200 -> drops cleanly to lowestNonlinear (60)
+    f.run(500); // elapsed 150 < 200
+    EQ(f.out.changedCount, 0u); EQ(f.out.requests[0].maxPerf, 200u);
+    f.run(550); // elapsed 200 >= 200 -> drops cleanly to lowestNonlinear (60)
     EQ(f.out.changedCount, 2u);
     EQ(f.out.requests[0].maxPerf, 60u);
     EQ(f.out.requests[0].minPerf, 20u);
@@ -586,24 +608,26 @@ static void tdie_thermal_hysteresis_and_signal_resolution() {
     EQ(thermalFromTdie(0, 95000, kThermalUnknown), kThermalUnknown);
     EQ(thermalFromTdie(75000, 0, kThermalUnknown), kThermalUnknown);
 
-    // Rising edge on 95 C TjMax: <89 nominal, 89 moderate, 92 heavy, 95 critical, 100 emergency.
+    // Rising edge on 95 C TjMax: <=95 C stays nominal (let PB2 SMU regulate up to TjMax),
+    // emergency safety caps engage only above TjMax: 97 moderate, 100 heavy, 103 critical, 105 emergency.
     ThermalLevel th = kThermalUnknown;
     th = thermalFromTdie(80000, 95000, th); EQ(th, kThermalNominal);
-    th = thermalFromTdie(88999, 95000, th); EQ(th, kThermalNominal);
-    th = thermalFromTdie(89000, 95000, th); EQ(th, kThermalModerate);
-    th = thermalFromTdie(92000, 95000, th); EQ(th, kThermalHeavy);
-    th = thermalFromTdie(95000, 95000, th); EQ(th, kThermalCritical);
-    th = thermalFromTdie(100000, 95000, th); EQ(th, kThermalEmergency);
+    th = thermalFromTdie(95000, 95000, th); EQ(th, kThermalNominal);
+    th = thermalFromTdie(96999, 95000, th); EQ(th, kThermalNominal);
+    th = thermalFromTdie(97000, 95000, th); EQ(th, kThermalModerate);
+    th = thermalFromTdie(100000, 95000, th); EQ(th, kThermalHeavy);
+    th = thermalFromTdie(103000, 95000, th); EQ(th, kThermalCritical);
+    th = thermalFromTdie(105000, 95000, th); EQ(th, kThermalEmergency);
 
     // Falling edge uses 3 C hysteresis so clocks do not chatter around a threshold.
-    th = thermalFromTdie(97000, 95000, th); EQ(th, kThermalEmergency); // 100 - 3
-    th = thermalFromTdie(96999, 95000, th); EQ(th, kThermalCritical);
-    th = thermalFromTdie(92000, 95000, th); EQ(th, kThermalCritical);  // 95 - 3
-    th = thermalFromTdie(91999, 95000, th); EQ(th, kThermalHeavy);
-    th = thermalFromTdie(89000, 95000, th); EQ(th, kThermalHeavy);     // 92 - 3
-    th = thermalFromTdie(88999, 95000, th); EQ(th, kThermalModerate);
-    th = thermalFromTdie(86000, 95000, th); EQ(th, kThermalModerate);  // 89 - 3
-    th = thermalFromTdie(85999, 95000, th); EQ(th, kThermalNominal);
+    th = thermalFromTdie(102000, 95000, th); EQ(th, kThermalEmergency); // 105 - 3
+    th = thermalFromTdie(101999, 95000, th); EQ(th, kThermalCritical);
+    th = thermalFromTdie(100000, 95000, th); EQ(th, kThermalCritical);  // 103 - 3
+    th = thermalFromTdie(99999, 95000, th); EQ(th, kThermalHeavy);
+    th = thermalFromTdie(97000, 95000, th); EQ(th, kThermalHeavy);      // 100 - 3
+    th = thermalFromTdie(96999, 95000, th); EQ(th, kThermalModerate);
+    th = thermalFromTdie(94000, 95000, th); EQ(th, kThermalModerate);   // 97 - 3
+    th = thermalFromTdie(93999, 95000, th); EQ(th, kThermalNominal);
 
     // Desktop spoofing a low-TDP MacBook SMBIOS: fake macOS Heavy warning + battery,
     // real CPU is cool (55 C) -> auto thermal ignores fake macOS warning, acOverride=1 restores AC.
@@ -647,9 +671,10 @@ static void cpu_profile_detection_and_tunables() {
     CHECK(perf.batteryEpp > desk.batteryEpp);
     CHECK(perf.baseEpp < desk.baseEpp);
     CHECK(ws.busyBoostThreshold >= desk.busyBoostThreshold);
-    EQ(recommendedIdleThresholdUs(kProfileMobileEco), 35u);
-    EQ(recommendedIdleThresholdUs(kProfileDesktop), 50u);
-    EQ(recommendedIdleThresholdUs(kProfileWorkstation), 75u);
+    EQ(recommendedIdleThresholdUs(kProfileMobileEco), 40u);
+    EQ(recommendedIdleThresholdUs(kProfileMobilePerf), 75u);
+    EQ(recommendedIdleThresholdUs(kProfileDesktop), 100u);
+    EQ(recommendedIdleThresholdUs(kProfileWorkstation), 125u);
 
     CpuProfile parsed = kProfileAuto;
     CHECK(profileFromName("mobile-eco", parsed) && parsed == kProfileMobileEco);

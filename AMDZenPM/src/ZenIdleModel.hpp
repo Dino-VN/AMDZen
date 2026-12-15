@@ -182,9 +182,9 @@ IdleGateResult evaluateIdleGates(const IdleGateInput &in);
 // from 0 to climb above it, which gives some hysteresis against single outliers.
 constexpr uint32_t kIdleEwmaShift = 2;
 constexpr uint32_t kIdleClampMult = 2;
-// 50 us: measured on a 5700X (tools/idlebench.sh, 2026-11-12), cores 2.1 W vs 2.7 W at
-// 200 us and 4.2 W with MWAIT C1 only; still well above the 18 us _CST C2 latency.
-constexpr uint32_t kIdleThresholdDefaultUs = 50;
+// 100 us: avoids L1/L2 cache flushes during short multi-core lock/IPC waits
+// while still keeping full CC6 residency across true 1-10 ms desktop idle gaps.
+constexpr uint32_t kIdleThresholdDefaultUs = 100;
 constexpr uint32_t kIdleThresholdMaxUs = 1000000;
 
 static inline uint64_t idleEwmaUpdate(uint64_t ewma, uint64_t sample, uint64_t clamp) {
@@ -285,23 +285,26 @@ static inline int choosePreferredCpu(const PreferredCoreTable &tbl, uint32_t ncp
     const bool hasPref = preferredCpu >= 0 && (uint32_t)preferredCpu < ncpu;
     const uint16_t prefRank = hasPref ? tbl.rankOfCpu[(uint32_t)preferredCpu] : 0;
     const uint16_t topRank = tbl.primaryCpu[0] < ncpu ? tbl.rankOfCpu[tbl.primaryCpu[0]] : 0;
-    // Keep warm MWAIT C1 threads on top-ranked cores (avoids unnecessary L2 thrash
-    // on rapid ping-pong between gold cores), while allowing weaker cores to
-    // return to an idle gold core.
-    if (hasPref && isShallow((uint32_t)preferredCpu) && prefRank >= topRank)
+    const uint32_t prefSib = hasPref ? tbl.siblingOfCpu[(uint32_t)preferredCpu] : 0xFFFFu;
+    const bool prefSibBusy = prefSib < ncpu && !isIdle(prefSib);
+    // Keep warm MWAIT C1 threads on top-ranked uncontended cores (avoids unnecessary
+    // L2 thrash on rapid ping-pong between gold cores), while allowing weaker or
+    // SMT-contended cores to steer onto a completely-idle physical core.
+    if (hasPref && !prefSibBusy && isShallow((uint32_t)preferredCpu) && prefRank >= topRank)
         return preferredCpu;
     for (uint32_t i = 0; i < tbl.count; ++i) {
         const uint32_t cand = tbl.primaryCpu[i];
         if (cand >= ncpu) continue;
-        // Table is sorted by descending rank: once we reach <= prefRank, no better core exists.
-        if (hasPref && tbl.rankOfCpu[cand] <= prefRank)
+        // Table is sorted by descending rank: once we reach <= prefRank, no better core
+        // exists UNLESS preferredCpu's SMT sibling is busy (any idle physical core beats SMT contention).
+        if (hasPref && !prefSibBusy && tbl.rankOfCpu[cand] <= prefRank)
             return preferredCpu;
         if (cand < lo || cand > hi) continue;
         if (!isIdle(cand)) continue;
         const uint32_t sib = tbl.siblingOfCpu[cand];
         if (sib < ncpu && !isIdle(sib)) continue;
-        // If preferredCpu is warm in shallow C1, only pull it onto a top-tier gold core.
-        if (hasPref && isShallow((uint32_t)preferredCpu) && tbl.rankOfCpu[cand] < topRank)
+        // If preferredCpu is warm in shallow C1 on an uncontended core, only pull it onto a gold core.
+        if (hasPref && !prefSibBusy && isShallow((uint32_t)preferredCpu) && tbl.rankOfCpu[cand] < topRank)
             return preferredCpu;
         return (int)cand;
     }

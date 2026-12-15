@@ -10,8 +10,6 @@ namespace zennative {
 void initSignals(SignalState &s){s.initialized=true;}
 void stopSignals(SignalState &s){s.initialized=false;}
 void snapshotSignals(SignalState &s,uint64_t,uint32_t){s.polled=true;}
-bool tickSignals(SignalState &s,PolicyState &p,const Topology &t,const zencppc::Caps *c,
-                 const Tunables &tun,uint64_t now,TickResult &out){return tick(p,t,s.cpus,s.system,c,tun,now,out);}
 }
 #include "../AMDZenPM/src/AMDZenPMNative.cpp"
 
@@ -177,7 +175,7 @@ static void lpmAndAdaptiveInterval(){
     s.lpmMode=0;s.nativeNudge();s.tick();
     REQUIRE(s.nativeDiag.requests[0].epp==128 && s.nativeDiag.requests[0].maxPerf==150);
     for(int i=0;i<12;++i)s.tick();
-    REQUIRE(s.nativeIntervalMs==200);
+    REQUIRE(s.nativeIntervalMs==100);
     s.nativeNudge();REQUIRE(s.nativeIntervalMs==50);
 }
 static void fixedGovernorsAndMsrNative(){
@@ -195,26 +193,32 @@ static void fixedGovernorsAndMsrNative(){
     REQUIRE(s.nativeDiag.acPower==zennative::kPowerExternal);
     REQUIRE(s.nativeDiag.thermal==zennative::kThermalNominal);
     REQUIRE(s.nativeDiag.requests[0].maxPerf==150);
-    // Real overheat (92 C on 95 C TjMax) triggers Heavy thermal cap even if macOS says nominal.
+    // Normal PB2 multi-core temp right at TjMax (95 C) stays Nominal (never fights PB2).
     s.native->signals.system.thermal=zennative::kThermalNominal;
-    s.lastTdie_mC=92000;s.tick();
+    s.lastTdie_mC=95000;s.tick();
+    REQUIRE(s.nativeDiag.thermal==zennative::kThermalNominal);
+    REQUIRE(s.nativeDiag.requests[0].maxPerf==150);
+    // Real overheat above TjMax (100 C on 95 C TjMax) triggers Heavy thermal cap even if macOS says nominal.
+    s.lastTdie_mC=100000;s.tick();
     REQUIRE(s.nativeDiag.thermal==zennative::kThermalHeavy);
     REQUIRE(s.nativeDiag.requests[0].maxPerf<150);
     s.stopNative();
 
     // Separate cppc-msr laptop path: mobile-eco profile + battery vs AC + LPM without PCC.
+    // Must use true per-core hardware CAP1.HighestPerf (196), NOT the display-only 166 prefcore numerator!
     rebootFixture();
     hw.boostDisabled[0]=hw.boostDisabled[1]=false;
     Service msr;msr.nativePending=false;msr.backend=kAMDZenBackendCppcMsr;msr.governor=kAMDZenGovCppcActive;
     msr.limitFast=0;msr.limitSlow=0;
     msr.info->cppcHighest=196;msr.info->cppcEffectiveHighest=166;msr.info->cppcNominal=120;
     msr.info->cppcLowestNonlinear=55;msr.info->cppcLowest=20;msr.info->tjMax_mC=95000;
+    msr.info->cppcRank[0]=196;
     msr.profileActive=zennative::kProfileMobileEco;msr.acPowerMode=0;msr.lastTdie_mC=50000;
     msr.reqDirty=false;
     REQUIRE(msr.nativeStepCppcMsr());
     REQUIRE(msr.reqDirty);
     REQUIRE(msr.nativeDiag.requests[0].epp==192); // mobile-eco batteryEpp
-    REQUIRE(msr.nativeDiag.requests[0].maxPerf==166);
+    REQUIRE(msr.nativeDiag.requests[0].maxPerf==196);
     msr.lpmMode=1;msr.reqDirty=false;reviewNow+=100000000ull;
     REQUIRE(msr.nativeStepCppcMsr());
     REQUIRE(msr.reqDirty);

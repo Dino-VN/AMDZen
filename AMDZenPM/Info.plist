@@ -15,7 +15,7 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.0.4</string>
+	<string>0.0.5</string>
 	<key>CFBundleSignature</key>
 	<string>????</string>
 	<key>CFBundleSupportedPlatforms</key>
@@ -23,7 +23,7 @@
 		<string>MacOSX</string>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>0.0.4</string>
+	<string>0.0.5</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>AMDZenPM</key>
@@ -55,7 +55,7 @@
 			<key>IdleMode</key>
 			<string>auto</string>
 			<key>IdleThresholdUs</key>
-			<integer>50</integer>
+			<integer>100</integer>
 			<key>SamplingDownFactor</key>
 			<integer>2</integer>
 			<key>TelemetryPeriodMs</key>

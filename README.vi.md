@@ -86,7 +86,7 @@ Script sẽ làm hộ bạn:
 
 Các cờ tùy chọn (khi chạy `./install.sh` hoặc `curl ... | bash -s -- <cờ>`):
 `--dry-run` xem trước không ghi, `--force` cài lại dù trùng phiên bản,
-`--version v0.0.4` chọn bản phát hành cụ thể, `--efi /Volumes/EFI` chỉ định sẵn EFI,
+`--version v0.0.5` chọn bản phát hành cụ thể, `--efi /Volumes/EFI` chỉ định sẵn EFI,
 `--status` xem trạng thái kext đang nạp.
 
 ### Cài đặt thủ công
@@ -200,7 +200,7 @@ ioreg -l -w0 -c AMDZenPM | grep -A40 '"Sensors"'
 Khi không có kext quản lý điện năng, macOS chỉ đưa CPU AMD vào trạng thái nghỉ nông CC1 (`sti; hlt`). `AMDZenPM` đăng ký hàm idle riêng qua `pmKextRegister` để nhân rảnh đi vào trạng thái cắt điện **CC6**:
 
 - Đọc cổng `CStateAddr + k` (từ MSR `C001_0073` và ACPI `_CST` / `C001_0296`) khi ngắt đang che, tương tự `acpi_idle` của Linux.
-- Tự chọn CC6 khi thời gian nghỉ dự đoán ≥ `kern.amdzen.idle_threshold_us` (mặc định `50 µs`; so sánh bằng `sudo sh tools/idlebench.sh`), ngược lại dùng MWAIT C1 hoặc HLT.
+- Tự chọn CC6 khi thời gian nghỉ dự đoán ≥ `kern.amdzen.idle_threshold_us` (mặc định `100 µs` trên desktop; so sánh bằng `sudo sh tools/idlebench.sh`), ngược lại dùng MWAIT C1 hoặc HLT.
 - Nếu gặp treo khi khởi động hoặc sau sleep, tắt hook bằng boot-arg `amdzen.idle=0`.
 
 ## Ảo hóa AMD-V / SVM (`AMDZenHV.kext`)

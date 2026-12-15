@@ -2,7 +2,7 @@
 // XnuPrivate.h — XNU x86_64 symbols exported to third-party kexts through
 // com.apple.kpi.unsupported that have no usable prototype in the MacOSX SDK.
 // Prototypes from xnu-12377 (osfmk/i386/mp.h, cpu_number.h, proc_reg.h, tsc.h).
-// Verified link-resolvable on macOS 26 (build-probe + tools/linkcheck.sh).
+// Verified link-resolvable on macOS 26 (tools/linkcheck.sh).
 //
 // NOT exported to third-party kexts (do not use): mp_cpus_call, mp_broadcast
 // (kpi.private), wrmsr_carefully, tscFreq, ml_get_max_cpus.
