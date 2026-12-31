@@ -26,7 +26,9 @@
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
+#ifndef AMDZEN_AUXKC
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
+#endif
 #include <kern/clock.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSArray.h>
@@ -576,6 +578,13 @@ void totals(IdleTotals *out, uint32_t ncpu) {
 }
 
 // ---------------------------------------------------------------- ACPI _CST
+#ifdef AMDZEN_AUXKC
+bool readAcpiCst(CstEntry *, uint32_t, uint32_t *n, char *where, uint32_t whereLen) {
+    if (n) *n = 0;
+    if (where && whereLen) where[0] = '\0';
+    return false;
+}
+#else
 namespace {
 
 IOACPIPlatformDevice *findProcessor0() {
@@ -664,6 +673,7 @@ bool readAcpiCst(CstEntry *out, uint32_t max, uint32_t *n, char *where, uint32_t
     res->release();
     return have;
 }
+#endif
 
 } // namespace idle
 } // namespace zen

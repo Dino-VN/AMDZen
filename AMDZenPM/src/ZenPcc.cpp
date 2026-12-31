@@ -1,7 +1,9 @@
 #include "ZenPcc.hpp"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
+#ifndef AMDZEN_AUXKC
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
+#endif
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSData.h>
@@ -20,6 +22,7 @@ SubspaceClaim subspaceClaim;
 bool threadContext() {
     return ml_get_interrupts_enabled() && !ml_at_interrupt_context() && preemption_enabled();
 }
+#ifndef AMDZEN_AUXKC
 Bytes bytes(const OSData *data) {
     return {static_cast<const uint8_t *>(data->getBytesNoCopy()), data->getLength()};
 }
@@ -177,6 +180,7 @@ Error tables(Descriptor &descriptor, Madt &madt, ProcessorNames &names) {
     OSSafeReleaseNULL(property);
     return error;
 }
+#endif
 } // namespace
 
 Channel::~Channel() {
@@ -237,6 +241,11 @@ bool Channel::discover(const uint16_t *apicIds, uint32_t ncpu, uint32_t *reason)
     IOLockUnlock(lock_);
     return ok;
 }
+#ifdef AMDZEN_AUXKC
+bool Channel::discoverLocked(const uint16_t *, uint32_t) {
+    return reject(Error::AcpiTables);
+}
+#else
 bool Channel::discoverLocked(const uint16_t *apicIds, uint32_t ncpu) {
     Descriptor descriptor{};
     Madt madt{};
@@ -292,6 +301,7 @@ bool Channel::discoverLocked(const uint16_t *apicIds, uint32_t ncpu) {
     publish();
     return true;
 }
+#endif
 
 bool Channel::map(const Descriptor &d) {
     // Limit to architectural x86 physical-address width (52), with arithmetic

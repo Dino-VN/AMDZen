@@ -366,6 +366,14 @@ static void runAction(void *arg) {
                         ? (zen_rdmsr_raw(MSR_CORE_ENERGY_STAT) & 0xFFFFFFFFull) : 0;
         o->hwPstateStatus = (primary && ctx->hwPst) ? zen_rdmsr_raw(MSR_HW_PSTATE_STATUS) : 0;
         o->hwcr = (ctx->ok & kOkHwcr) ? zen_rdmsr_raw(MSR_HWCR) : 0;
+#ifdef AMDZEN_AUXKC
+        o->cppcReadback = 0;
+        if (ctx->cppc) {
+            uint64_t en = 0, req = 0;
+            if (rdOk(MSR_CPPC_ENABLE, &en) && (en & 1u) && rdOk(MSR_CPPC_REQ, &req))
+                o->cppcReadback = 0x10000u | (uint32_t)(req & 0xffffu);
+        }
+#endif
     }
 }
 
@@ -739,6 +747,20 @@ bool CPU::discover(AMDZenInfo *info, CpuModelInfo *model) {
     if (haveCoreEnergy) feat |= AMDZEN_F_CORE_ENERGY;
 
     haveCppc = (feat & AMDZEN_F_CPPC) && (all & kCppcCore) == kCppcCore;
+#ifdef AMDZEN_AUXKC
+    // A single boot limit needs a common scale. Preferred-core ranks may differ.
+    if (haveCppc) {
+        const auto ref = decodeCppcCap1(c0.cppcCap1);
+        for (uint32_t i = 0; i < ncpu; ++i) {
+            const auto cap = decodeCppcCap1(s->cpu[i].cppcCap1);
+            if (cap.nominal != ref.nominal || cap.lowest != ref.lowest ||
+                cap.highest < cap.nominal || cap.lowest >= cap.nominal) {
+                haveCppc = false;
+                break;
+            }
+        }
+    }
+#endif
     if (!haveCppc) feat &= ~AMDZEN_F_CPPC;
 
     if (all & kOkPpin) { feat |= AMDZEN_F_PPIN; info->ppin = ctx.ppin; }

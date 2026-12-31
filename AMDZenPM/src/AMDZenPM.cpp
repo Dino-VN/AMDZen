@@ -690,6 +690,19 @@ bool AMDZenPM::tryInitHardware() {
         else if (blockReason == kAMDZenBlockNone) blockReason = kAMDZenBlockConflict;
     }
 
+#ifdef AMDZEN_AUXKC
+    // Fail closed before any control writes. No legacy fallback without ACPI
+    // discovery, even on hardware that exposes legacy P-state registers.
+    uint32_t maxPerf = 0;
+    OSObject *limit = getProperty("CppcMaxPerf");
+    if (!blockReason && (cppcPccOff || !sleepNotifier || !(info->features & AMDZEN_F_CPPC) ||
+                         !info->cppcLowest || !info->cppcNominal || !info->cppcHighest ||
+                         (limit && (!readU32(limit, &maxPerf) || maxPerf < info->cppcLowest ||
+                                    maxPerf > 255)))) {
+        blockReason = kAMDZenBlockUnsupported;
+    }
+#endif
+
     // ---- IRPERF (Linux enables it at boot except on Zen1, erratum 1054)
     zen_cpuid(0x80000008, 0, r);
     if ((r[1] & CPUID88_EBX_IRPERF) && !(info->features & AMDZEN_F_IRPERF) &&
@@ -704,6 +717,9 @@ bool AMDZenPM::tryInitHardware() {
     }
 
     chooseBackend();
+#ifdef AMDZEN_AUXKC
+    if (!blockReason && backend == kAMDZenBackendCppcMsr) limitSlow = maxPerf;
+#endif
 
     // ---- resolve per-CPU power profile (independent of fake SMBIOS)
     {
@@ -984,7 +1000,12 @@ void AMDZenPM::timerFired(IOTimerEventSource *src) {
     const uint32_t ncpu = minU(cpu.topo().ncpu, AMDZEN_MAX_CPUS);
     if (needPerf) {
         // An unanswered CPU must not leave an old buffer timestamp looking fresh.
-        for (uint32_t c = 0; c < ncpu; c++) rawCur[c].perf.tsc = 0;
+        for (uint32_t c = 0; c < ncpu; c++) {
+            rawCur[c].perf.tsc = 0;
+#ifdef AMDZEN_AUXKC
+            rawCur[c].cppcReadback = 0;
+#endif
+        }
         if (!ncpu) perfAnswered = false;
     }
     uint32_t ops = needPerf ? (zen::kOpSamplePerf | (doTel ? zen::kOpSampleSlow : 0)) : 0;
@@ -1523,6 +1544,14 @@ void AMDZenPM::publishProperties() {
     dictNum(d, "PStateLimit", s->pstateLimit);
     dictNum(d, "LimitFast", s->limitFast);
     dictNum(d, "LimitSlow", s->limitSlow);
+#ifdef AMDZEN_AUXKC
+    if (backend == kAMDZenBackendCppcMsr && s->numCpus) {
+        if (OSArray *a = OSArray::withCapacity(s->numCpus)) {
+            for (uint32_t c = 0; c < s->numCpus; c++) arrNum(a, rawTelemPrev[c].cppcReadback);
+            dictArr(d, "CPPCReadback", a);
+        }
+    }
+#endif
     if (backend == kAMDZenBackendCppcMsr || backend == kAMDZenBackendCppcPcc) dictNum(d, "EPP", s->epp);
     dictStr(d, "GovSource", govSource == zen::kGovSampleIdle ? "idle" :
                              (govSource == zen::kGovSamplePerf ? "aperf" : "hold"));

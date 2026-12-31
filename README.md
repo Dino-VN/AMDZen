@@ -263,6 +263,34 @@ make release  # package build/AMDZen-<version>.zip for GitHub Releases
 | `tools/` | `linkcheck.sh` offline linker check and `idlebench.sh` CC6 benchmark |
 | `docs/research/` | Register references, native policy notes, and AMD SVM Hypervisor ABI research |
 
+### Optional AMDZenPM build for the auxiliary kernel collection
+
+On machines with CPPC MSRs, use `make check-auxkc` to build and check
+`build/auxkc/AMDZenPM.kext`. This target only builds files. The normal
+OpenCore build and release archive keep ACPI PCC and idle support.
+
+Some macOS builds list `_gIOACPIHardwareIDKey` in the boot collection but
+cannot bind it when linking an auxiliary kernel collection (AuxKC). This
+profile omits ACPI PCC and `_CST` discovery, removes the IOACPIFamily
+dependency and `OSBundleRequired` from the generated plist, and defaults
+to the OS idle handler. It blocks control if CPPC MSRs are unavailable or
+the CPUs disagree on the nominal or lowest performance level.
+
+The default auxiliary build starts with the governor set to `none`.
+Check `CPUInfo` in `ioreg -r -c AMDZenPM -l -w0` for the CPPC range.
+To start in active mode with a ceiling, build with
+`make check-auxkc CPPC_MAX_PERF=<level>`. Use a positive integer in the
+CPU's CPPC performance scale (1–255). A value below the hardware minimum
+blocks control. The driver leaves the minimum override unset, so firmware
+can still reduce performance at idle. Boot arguments retain precedence.
+
+For a nominal frequency in MHz, estimate the level with
+`floor(target MHz × CPPCNominal / nominal MHz)`. The request is a performance
+limit. Actual MHz can vary. In the `Sensors` dictionary, each `CPPCReadback`
+entry reports one logical CPU's sampled request. Bit 16 indicates a valid
+read with CPPC enabled. Bits 15–8 contain the minimum and bits 7–0 the
+maximum. Zero indicates a disabled or unavailable reading.
+
 ## Support
 
 I work on this in my free time and test on my own hardware. If the kexts are
