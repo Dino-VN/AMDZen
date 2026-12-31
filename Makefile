@@ -81,6 +81,35 @@ HV_OBJS      := $(patsubst $(HV_SRCDIR)/%.cpp,$(HV_OBJDIR)/%.o,$(HV_SRCS)) \
 
 all: $(KEXT)/Contents/_CodeSignature/CodeResources $(SMC_KEXT)/Contents/_CodeSignature/CodeResources $(HV_KEXT)/Contents/_CodeSignature/CodeResources
 
+# Build PM separately so switching profiles never reuses OpenCore objects.
+# Generate the auxiliary personality from the normal one before signing.
+AUX_DIR := $(BUILD)/auxkc
+AUX_PM := $(AUX_DIR)/$(NAME).kext
+export CPPC_MAX_PERF :=
+.PHONY: auxkc check-auxkc
+auxkc:
+	@mkdir -p $(AUX_DIR)
+	@set -eu; p=$(AUX_DIR)/Info.plist; cp $(PLIST) $$p; \
+	plutil -remove OSBundleRequired $$p; \
+	/usr/libexec/PlistBuddy -c 'Delete :OSBundleLibraries:com.apple.iokit.IOACPIFamily' $$p; \
+	plutil -replace IOKitPersonalities.AMDZenPM.IdleMode -integer 0 $$p; \
+	if [ -n "$$CPPC_MAX_PERF" ]; then \
+	  case "$$CPPC_MAX_PERF" in *[!0-9]*|0*) echo "Expected CPPC_MAX_PERF in 1..255"; exit 1;; esac; \
+	  [ "$$CPPC_MAX_PERF" -le 255 ] || { echo "Expected CPPC_MAX_PERF in 1..255"; exit 1; }; \
+	  plutil -insert IOKitPersonalities.AMDZenPM.CppcMaxPerf -integer "$$CPPC_MAX_PERF" $$p; \
+	else plutil -replace IOKitPersonalities.AMDZenPM.Governor -string none $$p; fi
+	$(MAKE) BUILD=$(AUX_DIR) PLIST=$(AUX_DIR)/Info.plist \
+	  CXXFLAGS="$(CXXFLAGS) -DAMDZEN_AUXKC" $(AUX_PM)/Contents/_CodeSignature/CodeResources
+
+check-auxkc: auxkc
+	codesign -v --strict $(AUX_PM)
+	@p=$(AUX_PM)/Contents/Info.plist; \
+	if /usr/libexec/PlistBuddy -c 'Print :OSBundleLibraries' $$p | grep -q IOACPIFamily; then \
+	  echo "Unexpected ACPI dependency"; exit 1; fi
+	@nm -u $(AUX_PM)/Contents/MacOS/$(NAME) > $(AUX_DIR)/imports
+	@if grep -i IOACPI $(AUX_DIR)/imports; then echo "Unexpected ACPI import"; exit 1; fi
+	sh $(ROOT)/tools/linkcheck.sh $(AUX_PM)
+
 $(OBJDIR)/%.o: $(SRCDIR)/%.cpp $(HDRS)
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
