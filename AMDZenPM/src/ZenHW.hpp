@@ -47,6 +47,9 @@ struct PerCpuRaw {
     uint64_t coreEnergy;      // C001_029A (only on the primary thread of each core)
     uint64_t hwPstateStatus;  // C001_0293 (primary thread only)
     uint64_t hwcr;            // C001_0015
+#ifdef AMDZEN_AUXKC
+    uint32_t cppcReadback;    // bit 16: enabled and valid, bits 15:0: CPPC_REQ min/max
+#endif
 };
 
 // Operations for one rendezvous (bitmask).

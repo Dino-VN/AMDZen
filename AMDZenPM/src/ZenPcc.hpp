@@ -71,7 +71,9 @@ private:
     IOMemoryDescriptor *sharedMemory_ = nullptr, *doorbellMemory_ = nullptr;
     IOMemoryMap *sharedMap_ = nullptr, *doorbellMap_ = nullptr;
     bool attempted_ = false, discovered_ = false, claimed_ = false;
+#ifndef AMDZEN_AUXKC
     CpuRegisters cpus_[kMaxCpus]{};
+#endif
     MappedAccessor accessor_;
     Engine engine_;
     uint32_t error_ = uint32_t(Error::Ok);
